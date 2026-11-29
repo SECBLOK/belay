@@ -1,7 +1,8 @@
 //! Data-region classifier for Belay's command gate.
 //!
 //! `mask_data_regions` blanks inert text spans — shell comments, `echo`/
-//! `printf` argument lists, and the value of `git commit -m`/`--message` and
+//! `printf` argument lists (and those of PowerShell's `Write-Output`/
+//! `Write-Host` family), and the value of `git commit -m`/`--message` and
 //! `git log --grep` — to single spaces, so the deny/ask rule matcher in
 //! `rules.rs` (an unanchored substring/regex search over one haystack
 //! string) no longer confuses text that only ever sits inside a comment or a
@@ -229,8 +230,17 @@ impl Scanner<'_> {
                 if let Some(word_end) = word_end_at(self.chars, i) {
                     let word: String = self.chars[i..word_end].iter().collect();
                     match word.as_str() {
-                        "echo" | "printf" => {
-                            i = self.scan_data_region(word_end, Terminator::TopLevelSep)?;
+                        // A print command's output piped into a shell or
+                        // interpreter is a program, not data: scan it as an
+                        // already-disqualified argument (content visible,
+                        // only quote/paren punctuation blanked).
+                        w if w == "echo" || w == "printf" || is_powershell_print(w) => {
+                            let program = pipeline_feeds_interpreter(self.chars, word_end);
+                            i = self.scan_data_region_as(
+                                word_end,
+                                Terminator::TopLevelSep,
+                                program,
+                            )?;
                             cmd_start = false;
                             continue;
                         }
@@ -312,9 +322,22 @@ impl Scanner<'_> {
     ///
     /// Returns `None` on an unbalanced quote (fail-safe).
     fn scan_data_region(&mut self, start: usize, terminator: Terminator) -> Option<usize> {
+        self.scan_data_region_as(start, terminator, false)
+    }
+
+    /// [`Scanner::scan_data_region`], optionally starting out disqualified:
+    /// `program = true` leaves the content visible from the first byte (only
+    /// the structural punctuation is blanked), for a print command whose
+    /// output a later pipeline stage executes.
+    fn scan_data_region_as(
+        &mut self,
+        start: usize,
+        terminator: Terminator,
+        program: bool,
+    ) -> Option<usize> {
         let mut i = start;
         let mut quote: Option<char> = None;
-        let mut disqualified = false;
+        let mut disqualified = program;
 
         while i < self.chars.len() {
             let c = self.chars[i];
@@ -510,6 +533,195 @@ impl Scanner<'_> {
         }
         Some(i)
     }
+}
+
+/// PowerShell's print cmdlets, which take their arguments as data exactly as
+/// `echo` does (`echo` is PowerShell's alias for `Write-Output`). Matched
+/// case-insensitively, as PowerShell does. The same disqualifiers apply to
+/// their arguments: PowerShell runs code inside an argument only through `$`
+/// (`$(...)`, also inside double quotes), `(...)`, or a backtick escape, all
+/// of which already leave the argument visible.
+fn is_powershell_print(word: &str) -> bool {
+    [
+        "write-output",
+        "write-host",
+        "write-information",
+        "write-verbose",
+        "write-warning",
+        "write-debug",
+    ]
+    .iter()
+    .any(|w| word.eq_ignore_ascii_case(w))
+}
+
+/// True if the pipeline that the print command ending at `from` belongs to
+/// has a later stage that executes its input: a shell, `iex`, `cmd`,
+/// `source`/`.`/`eval`, or an interpreter reading its program from stdin
+/// (see [`stage_executes_input`]). Any such stage counts, however many
+/// stages (`tee`, `cat`, `sed`, ...) sit in between, since the printed text
+/// still flows into it.
+///
+/// Walks forward with the same quote tracking as the scanner, splitting
+/// stages at an unquoted `|` (and `|&`); `||`, `&&`, `;`, a background `&`
+/// or a newline ends the pipeline. A `&` touching `>` (`2>&1`, `&>f`) is a
+/// redirection, and a `&` opening a stage is PowerShell's call operator.
+/// Errs toward `true` only in the sense that an unknown dynamic command
+/// (`| $(which sh)`) counts as executing; an unbalanced quote just ends the
+/// walk (the caller's own scan then fails safe on it anyway).
+fn pipeline_feeds_interpreter(chars: &[char], from: usize) -> bool {
+    let mut i = from;
+    let mut quote: Option<char> = None;
+    // Start of the current downstream stage; `None` while still inside the
+    // print command's own stage.
+    let mut stage: Option<usize> = None;
+    let stage_is_blank = |s: Option<usize>, end: usize| {
+        s.is_some_and(|s| chars[s..end].iter().all(|c| c.is_whitespace()))
+    };
+
+    while i < chars.len() {
+        let c = chars[i];
+        if quote.is_none() && (c == '\'' || c == '"') && !is_escaped(chars, i) {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q && (q == '\'' || !is_escaped(chars, i)) {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '#' && is_comment_start(chars, i) {
+            break;
+        }
+        if is_escaped(chars, i) {
+            i += 1;
+            continue;
+        }
+        match c {
+            '|' if chars.get(i + 1) == Some(&'|') => break,
+            '|' => {
+                if stage.is_some_and(|s| stage_executes_input(&chars[s..i])) {
+                    return true;
+                }
+                i += 1;
+                if chars.get(i) == Some(&'&') {
+                    i += 1; // bash `|&`
+                }
+                stage = Some(i);
+                continue;
+            }
+            '&' if chars.get(i + 1) == Some(&'&') => break,
+            '&' if (i > 0 && chars[i - 1] == '>') || chars.get(i + 1) == Some(&'>') => {}
+            '&' if stage_is_blank(stage, i) => {} // PowerShell call operator
+            '&' | ';' => break,
+            '\n' if stage_is_blank(stage, i) => {} // `cmd |` newline `sh`
+            '\n' => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    stage.is_some_and(|s| stage_executes_input(&chars[s..i.min(chars.len())]))
+}
+
+/// Commands that run another command named in their own arguments; the
+/// stage is judged by the commands after them.
+const STAGE_WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "time", "nice", "ionice",
+    "stdbuf", "timeout", "busybox", "xargs", "&", "foreach-object", "%",
+];
+
+/// Commands that execute what they read on stdin.
+const STAGE_SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "fish", "csh", "tcsh", "pwsh",
+    "powershell", "cmd", "iex", "invoke-expression", "source", ".", "eval",
+];
+
+/// True if one pipeline stage's text executes its stdin. Its first command
+/// word (path and `.exe` stripped, case folded, `VAR=x` assignments and
+/// `(`/`{` openers skipped) is checked; after a wrapper (`sudo -u root sh`,
+/// `xargs -I{} sh -c`, `ForEach-Object { iex $_ }`) every later word is.
+fn stage_executes_input(stage: &[char]) -> bool {
+    let text: String = stage.iter().collect();
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c| c == '\'' || c == '"')
+                .trim_start_matches(['(', '{'])
+                .to_string()
+        })
+        .collect();
+    let mut after_wrapper = false;
+    for (n, word) in words.iter().enumerate() {
+        if word.is_empty() || (!after_wrapper && is_env_assignment(word)) {
+            continue;
+        }
+        if word.starts_with('$') || word.starts_with('`') {
+            return true; // dynamic command name: unknown, so assume it runs
+        }
+        let name = command_basename(word);
+        if STAGE_WRAPPERS.contains(&name.as_str()) {
+            after_wrapper = true;
+            continue;
+        }
+        if STAGE_SHELLS.contains(&name.as_str()) {
+            return true;
+        }
+        if is_stdin_interpreter(&name) {
+            return interpreter_runs_stdin(&words[n + 1..]);
+        }
+        if !after_wrapper {
+            return false;
+        }
+    }
+    false
+}
+
+/// `FOO=bar` (a leading environment assignment, not a command).
+fn is_env_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty() && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+    })
+}
+
+/// `/usr/bin/Python3.EXE` -> `python3`.
+fn command_basename(word: &str) -> String {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+    base.strip_suffix(".exe").map(str::to_string).unwrap_or(base)
+}
+
+/// Interpreters that read their program from stdin when given none:
+/// `python`, `python3`, `python3.12`, `node`, `ruby`, `perl`.
+fn is_stdin_interpreter(name: &str) -> bool {
+    let python = name
+        .strip_prefix("python")
+        .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    python || matches!(name, "node" | "nodejs" | "ruby" | "perl")
+}
+
+/// Given the words after an interpreter, true if it reads its program from
+/// stdin: no script argument at all, or `-` as the script. A script file or
+/// `-m module` reads stdin as data. With an inline program (`-c`, `-e`, `-E`,
+/// `-p`), true only when that program both reads stdin and executes
+/// something (`exec(sys.stdin.read())`), as in `rce.pipe_to_shell`.
+fn interpreter_runs_stdin(args: &[String]) -> bool {
+    for (n, arg) in args.iter().enumerate() {
+        match arg.as_str() {
+            "-" => return true,
+            "-m" => return false,
+            "-c" | "-e" | "-E" | "-p" => {
+                let program = args[n + 1..].join(" ").to_ascii_lowercase();
+                return program.contains("stdin")
+                    && ["exec", "eval", "system", "popen", "compile", "spawn", "run("]
+                        .iter()
+                        .any(|sink| program.contains(sink));
+            }
+            a if a.starts_with('-') => continue,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// True if `chars[i]` is backslash-escaped: preceded by an odd number of
@@ -862,6 +1074,134 @@ mod tests {
         visible("echo k >> ~/.ssh/authorized_keys", "authorized_keys");
         visible("echo k > /tmp/out", "/tmp/out");
         visible("printf k >> ~/.ssh/authorized_keys", "authorized_keys");
+    }
+
+    /// PowerShell's print cmdlets take data exactly as `echo` does (`echo` is
+    /// itself PowerShell's alias for `Write-Output`), in any case.
+    #[test]
+    fn powershell_write_cmdlet_arguments_are_masked() {
+        inert(r#"Write-Output "Remove-Item rules\catalog.yaml""#, "Remove-Item");
+        inert("Write-Host 'rm -rf / now'", "rm -rf /");
+        inert("write-output rm -rf / now", "rm -rf /");
+        inert("Write-Information 'rm -rf / now'", "rm -rf /");
+        inert("Write-Verbose 'rm -rf / now'", "rm -rf /");
+        inert("Write-Warning 'rm -rf / now'", "rm -rf /");
+    }
+
+    /// Same limits as `echo`: a separator or redirection ends the data, and a
+    /// subexpression (`$(...)`, `(...)`) makes the whole argument visible.
+    #[test]
+    fn powershell_write_cmdlet_arguments_keep_echo_limits() {
+        visible("Write-Output hi; Remove-Item x", "Remove-Item x");
+        visible("Write-Output hi | Set-Content x", "Set-Content x");
+        visible("Write-Output k >> ~/.ssh/authorized_keys", "authorized_keys");
+        visible(r#"Write-Output "$(Remove-Item x)""#, "Remove-Item x");
+        visible("Write-Host (Remove-Item x)", "Remove-Item x");
+    }
+
+    // ---- print output piped into a shell or interpreter ----------------
+    //
+    // `echo '<cmd>' | sh` runs `<cmd>`: once a print command's output feeds
+    // a shell/interpreter later in the same pipeline, its arguments are the
+    // program, not data, and must stay visible so the payload meets the
+    // normal rules.
+
+    #[test]
+    fn echo_piped_into_a_shell_stays_visible() {
+        for cmd in [
+            "echo 'rm -rf ~' | sh",
+            "echo 'rm -rf ~' |sh",
+            "echo \"rm -rf ~\" | bash",
+            "echo rm -rf ~ | zsh",
+            "echo 'rm -rf ~' | dash",
+            "echo 'rm -rf ~' | /bin/sh",
+            "echo 'rm -rf ~' | bash -s",
+            "echo 'rm -rf ~' | sudo sh",
+            "echo 'rm -rf ~' | sudo -u root bash",
+            "echo 'rm -rf ~' | env FOO=1 sh",
+            "echo 'rm -rf ~' |& sh",
+            "echo 'rm -rf ~' 2>&1 | sh",
+            "printf 'rm -rf ~' | bash",
+            "printf '%s\\n' 'rm -rf ~' | sh",
+            "true && echo 'rm -rf ~' | sh",
+        ] {
+            visible(cmd, "rm -rf ~");
+        }
+    }
+
+    #[test]
+    fn echo_piped_through_tee_or_cat_into_a_shell_stays_visible() {
+        visible("echo 'rm -rf ~' | tee /dev/null | sh", "rm -rf ~");
+        visible("echo 'rm -rf ~' | cat | bash", "rm -rf ~");
+        visible("echo 'rm -rf ~' | cat - | bash", "rm -rf ~");
+    }
+
+    #[test]
+    fn echo_piped_into_xargs_or_source_stays_visible() {
+        visible("echo 'rm -rf ~' | xargs sh -c", "rm -rf ~");
+        visible("echo 'rm -rf ~' | xargs -I{} sh -c '{}'", "rm -rf ~");
+        visible("echo 'rm -rf ~' | source /dev/stdin", "rm -rf ~");
+        visible("echo 'rm -rf ~' | . /dev/stdin", "rm -rf ~");
+        visible("echo 'rm -rf ~' | eval \"$(cat)\"", "rm -rf ~");
+    }
+
+    #[test]
+    fn echo_piped_into_a_bare_interpreter_stays_visible() {
+        for cmd in [
+            "echo 'import os; os.system(1)' | python",
+            "echo 'import os; os.system(1)' | python3",
+            "echo 'import os; os.system(1)' | /usr/bin/python3.12 -",
+            "echo 'import os; os.system(1)' | python -u",
+            "echo 'import os; os.system(1)' | node",
+            "echo 'import os; os.system(1)' | ruby",
+            "echo 'import os; os.system(1)' | perl",
+            "echo 'import os; os.system(1)' | python3 -c 'exec(sys.stdin.read())'",
+        ] {
+            visible(cmd, "import os; os.system(1)");
+        }
+    }
+
+    #[test]
+    fn powershell_print_piped_into_an_interpreter_stays_visible() {
+        for cmd in [
+            "Write-Output 'rm -rf ~' | iex",
+            "Write-Output 'rm -rf ~' | Invoke-Expression",
+            "write-host 'rm -rf ~' | IEX",
+            "echo 'rm -rf ~' | iex",
+            "Write-Output 'rm -rf ~' | pwsh -Command -",
+            "Write-Output 'rm -rf ~' | powershell.exe -",
+            "Write-Output 'rm -rf ~' | cmd",
+            "Write-Output 'rm -rf ~' | cmd.exe /q",
+            "Write-Output 'rm -rf ~' | & iex",
+        ] {
+            visible(cmd, "rm -rf ~");
+        }
+    }
+
+    /// The data reading stays: output piped into a non-interpreter, into an
+    /// interpreter that runs a script file or module (stdin is its data),
+    /// redirected to a file, or a pipeline that ended before the shell.
+    #[test]
+    fn echo_piped_into_a_non_interpreter_stays_inert() {
+        for cmd in [
+            "echo 'rm -rf ~' | grep rm",
+            "echo 'rm -rf ~' | grep sh",
+            "echo 'rm -rf ~' | wc -l",
+            "echo 'rm -rf ~' | tee notes.txt",
+            "echo 'rm -rf ~' > notes.txt",
+            "echo 'rm -rf ~' >> run.sh",
+            "echo 'rm -rf ~' | python script.py",
+            "echo 'rm -rf ~' | python -m json.tool",
+            "echo 'rm -rf ~' | node -e 'console.log(1)'",
+            "echo 'rm -rf ~' | python3 -c 'import sys; print(len(sys.stdin.read()))'",
+            "echo 'rm -rf ~'; sh -c 'true'",
+            "echo 'rm -rf ~' && bash build.sh",
+            "echo 'rm -rf ~' || sh",
+            "Write-Output 'rm -rf ~' | Set-Content notes.txt",
+            "Write-Output 'rm -rf ~' | Out-File x.txt",
+        ] {
+            inert(cmd, "rm -rf ~");
+        }
     }
 
     #[test]

@@ -49,6 +49,7 @@ fn etw_session_delivers_records_when_a_process_starts() {
     }
 
     let _ = child.kill();
+    let _ = child.wait(); // reap it, so no zombie/handle outlives the test
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = pump.join();
 

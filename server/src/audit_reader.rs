@@ -74,7 +74,7 @@ pub fn summarize(rows: &[Value]) -> PostureSummary {
     }
     // Stable sort: count desc, ties broken by insertion order (first-encountered wins)
     let mut ranked: Vec<_> = counts.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1)); // stable sort preserves insertion order on ties
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.1)); // stable sort preserves insertion order on ties
     let top_rules = ranked
         .into_iter()
         .take(8)

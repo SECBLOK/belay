@@ -185,8 +185,12 @@ pub fn run_daemon_with_shutdown(shutdown: Arc<AtomicBool>) {
     // on the CLOSED desktop apps (Claude Desktop, ChatGPT/Codex desktop), since
     // the target app reads the decoy itself — no hook, no privilege. DETECTION
     // ONLY: it records the read, it cannot prevent it (see watch_win.rs).
+    //
+    // The decoys are planted once here and shared with the ETW block below:
+    // planting rewrites the files, and a rewrite after the poller has taken its
+    // baseline moves their last-access time, which it reports as a read.
     #[cfg(windows)]
-    {
+    let honeypot: Option<std::sync::Arc<crate::honeypot::Honeypot>> = {
         use crate::honeypot::{watch_win, Honeypot};
 
         match Honeypot::plant(&crate::paths::data_dir()) {
@@ -208,18 +212,24 @@ pub fn run_daemon_with_shutdown(shutdown: Arc<AtomicBool>) {
                     paths.len()
                 );
                 let mut watcher = watch_win::CanaryWatcher::new(&paths);
+                let hp = std::sync::Arc::new(hp);
+                let poll_hp = hp.clone();
                 std::thread::spawn(move || loop {
                     for ev in watcher.poll() {
-                        if let Some(verdict) = hp.classify_access(&ev) {
+                        if let Some(verdict) = poll_hp.classify_access(&ev) {
                             watch_win::record_canary_trip(&ev, &verdict);
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1500));
                 });
+                Some(hp)
             }
-            Err(e) => eprintln!("[belayd] canary disabled — could not plant decoys: {e}"),
+            Err(e) => {
+                eprintln!("[belayd] canary disabled — could not plant decoys: {e}");
+                None
+            }
         }
-    }
+    };
 
     // Phase-2 Tier-2: ETW real-time DETECT — SERVICE-ONLY (needs LocalSystem for a
     // kernel real-time session; the per-user console daemon must never start it).
@@ -232,7 +242,6 @@ pub fn run_daemon_with_shutdown(shutdown: Arc<AtomicBool>) {
     if running_as_service() {
         use crate::engine::{evaluate_event, types::SessionState};
         use crate::etw::{decode, EtwSession};
-        use crate::honeypot::Honeypot;
 
         match EtwSession::open() {
             Ok(session) => {
@@ -241,7 +250,8 @@ pub fn run_daemon_with_shutdown(shutdown: Arc<AtomicBool>) {
                 let etw_shutdown = shutdown.clone();
                 std::thread::spawn(move || session.run(tx, etw_shutdown));
 
-                let hp = Honeypot::plant(&crate::paths::data_dir()).ok();
+                // The decoys planted for the canary above; never plant them again.
+                let hp = honeypot.clone();
                 std::thread::spawn(move || {
                     let mut state = SessionState::new("etw");
                     while let Ok(rec) = rx.recv() {

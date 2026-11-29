@@ -1139,7 +1139,7 @@ mod tests {
         // `skills::watch`'s tests, so this never touches the real $HOME/.belay.
         let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", tmp.path());
+        crate::skills::set_test_home(tmp.path());
         let src_root = tempfile::tempdir().unwrap();
         let skill = src_root.path().join("proj/.claude/skills/restored");
         std::fs::create_dir_all(&skill).unwrap();
@@ -1156,7 +1156,7 @@ mod tests {
     fn restore_quarantine_sets_a_baseline_for_the_restored_skill() {
         let _home_guard = HOME_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", tmp.path());
+        crate::skills::set_test_home(tmp.path());
         // A benign skill dir under a skill root.
         let dir = tmp.path().join("proj/.claude/skills/hello");
         std::fs::create_dir_all(&dir).unwrap();

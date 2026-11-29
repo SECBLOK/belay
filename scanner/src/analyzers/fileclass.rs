@@ -70,6 +70,7 @@ const CONTEXTUAL_RULES: &[&str] = &[
     "persist.sudo",
     "destructive.db_drop",
     "tamper.agent_config_write",
+    "tamper.agent_config_shell_write",
     // MCP dynamic-dispatch indicator: meaningful for a live tool CALL, but a
     // static scan of an MCP server's own source legitimately contains
     // "tool_name"/"dispatch" everywhere — noise outside an executed script.

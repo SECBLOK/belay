@@ -134,6 +134,9 @@ timeout. Run with `--observe` first to tune in log-only mode before enforcing.
 - **MCP proxy** (`mcp-proxy`) — wrap any MCP server so every `tools/call` is
   gated; fail-closed. Also scans tool *responses* for embedded injection
   markers and alerts, correlated against any secret-holding session.
+- **Belay Router** (preview, not in the release downloads yet) — a local proxy between Claude Code or Codex
+  and its model API that redacts secrets and card, bank and ID numbers from every request,
+  prompts and `CLAUDE.md` included, before it leaves the machine. See [Belay Router](#belay-router-preview).
 - **Deterministic rule catalog** — secrets, egress, destructive, RCE, supply-chain,
   persistence, priv-esc, recon, config-tamper, plus **arm→sink** and **"lethal-trifecta"**
   session correlation.
@@ -240,6 +243,203 @@ x86_64-unknown-linux-musl`), which needs the musl toolchain — install `musl-to
 Contributions are welcome — see [`CONTRIBUTING.md`](./CONTRIBUTING.md). Contributions
 require a CLA + DCO sign-off.
 
+## Belay Router (preview)
+
+Hooks gate tool calls, but they never see what goes into the model: the system
+prompt, `CLAUDE.md`, the text you paste into a prompt, or `count_tokens`
+traffic. **Belay Router** is a local reverse proxy on `127.0.0.1:8788` that
+sits between the agent (Claude Code or Codex) and its model API and inspects
+*every* outbound request. For each request it does one of three things:
+
+- **allow** it unchanged;
+- **redact** sensitive values to typed placeholders such as
+  `⟦BELAY:SECRET.API_KEY:1⟧`. A per-session vault keeps those placeholders
+  byte-stable across turns, so prompt caching and thinking signatures keep
+  working;
+- **block** it with an HTTP 400 and `x-should-retry: false`, before anything
+  leaves the machine.
+
+<div align="center">
+<img src=".github/readme-assets/router-redaction.jpg" alt="Claude Code in a PowerShell terminal, routed through Belay Router. The prompt asks it to deploy with a Postgres connection string and an AWS access key. Claude answers that the credentials never reached it because Belay replaced them with placeholders, declines to deploy with them, and asks for the secrets as environment variables instead. Belay's status line at the bottom reads: enforce, last: REDACT PII.PERSON_NAME ×13, SECRET.CONNECTION_STRING ×5, +2 more, 23 blocks (3 cached), 9.3 s" width="720">
+</div>
+
+The connection string and key in this prompt are demo values. The model only
+received placeholders, which is why it refuses to use them. Its reply still
+shows the real values because the router puts `SECRET.*` values back into the
+streamed response on your machine (`--restore`, default `secrets`), so the
+agent's own tools can use them; the real values were never sent upstream.
+
+The last line of the screenshot is Belay's status line for Claude Code
+(`belay router status-line`). It shows the mode (`enforce` or `observe`),
+the last decision and its most frequent labels, how many blocks of the
+request were checked and how many of those came from the session cache, the
+classification time, and how long ago it was. A window that does not go through the router says so, and a
+routed window whose router is down warns that its requests will fail.
+
+Values are restored in `text_delta` and tool-call arguments. Thinking blocks,
+signatures, `tools` and the system attribution block are never touched.
+
+The rule-based classifier covers provider key formats,
+PEM private keys, Luhn-checked cards, IBAN mod-97, ABA routing numbers, SSNs
+and keyword+entropy secrets. The **belay-1** model, an on-device ONNX
+classifier, runs alongside the rules when it is present: it adds names,
+low-entropy passwords and other context-dependent values (PII, PHI and
+financial data), and a rule hit is never downgraded. With belay-1 loaded, the
+machine owner's own name and email are treated as sensitive too. They are
+redacted like anyone else's, and restored in responses by default because
+paths on your machine often contain them. They are taken from the OS account name and your
+global git `user.name` / `user.email`, or from `BELAY_IDENTITY_NAMES`,
+`BELAY_IDENTITY_FIRST_NAMES` and `BELAY_IDENTITY_EMAILS` (`;`-separated);
+`BELAY_IDENTITY=off` turns this off.
+
+**belay-1 is not distributed yet (preview).** Without it the router runs the
+rule-based classifier only; its startup line names the classifier in use.
+
+### Availability
+
+The router is a separate program, `belay-router`. Its source is not public
+yet, and the binaries attached to GitHub releases include neither it nor
+belay-1. Where it is installed next to `belay`, `belay router ...` and
+`belay model ...` run it with the same arguments. Where it is not, those
+commands say so and exit with code 3, and the desktop app hides its routing
+switch. The commands in the rest of this section need the router.
+
+On Windows, `scripts/build-windows-installer.ps1 -NoRouter` builds the
+desktop installer from this repository alone. Given a `belay-router`
+checkout (`-RouterDir`, by default `belay-router` next to this checkout),
+it bundles the router as well, and belay-1 if it finds the model and ONNX Runtime files (in
+`$env:BELAY_MODELS_DIR\belay-1` or `%ProgramData%\Belay\models\belay-1` by
+default); `-AllowNoModel` lets the build go ahead without them, giving a
+rules-only router. When you upgrade an install built this way, the Belay
+service restarts on its own, and if autostart is on the router comes back
+when the desktop app opens.
+
+### Claude Code
+
+```bash
+belay router install --agent claude-code
+belay router serve --background          # macOS/Linux: install does not start it
+```
+
+This sets `env.ANTHROPIC_BASE_URL` to `http://127.0.0.1:8788` in
+`~/.claude/settings.json`, so Claude Code started from a terminal goes through
+the router. On Windows it also turns on a per-user logon entry that runs
+`belay router serve --background` (no admin rights), and starts the router in
+the background now if nothing is listening on the port. `--no-autostart`
+skips both. On macOS and Linux, keep the router running yourself, for example
+with `belay router serve --background` from your login session.
+
+To try it in one terminal without changing any settings (PowerShell, as in
+the screenshot above):
+
+```powershell
+belay router serve --background
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8788"; claude
+```
+
+`install` backs up `settings.json` once, to `settings.json.belay-router-backup`.
+It refuses to replace an existing `ANTHROPIC_BASE_URL` unless you pass `--force`.
+It works with both API keys and a claude.ai login, because the router forwards
+`Authorization`, `x-api-key` and `anthropic-beta` verbatim. To stop users bypassing
+the router, put `ANTHROPIC_BASE_URL` in managed settings together with
+`allowedProviders: ["customEndpoint"]`.
+
+To get the status line shown above, add this to `~/.claude/settings.json`:
+
+```json
+"statusLine": { "type": "command", "command": "belay router status-line" }
+```
+
+### Codex
+
+```bash
+belay router install --agent codex       # edits ~/.codex/config.toml (or $CODEX_HOME)
+belay router serve --background          # macOS/Linux: install does not start it
+```
+
+As with Claude Code, on Windows this also turns on autostart and starts the
+router (`--no-autostart` skips both). It adds `model_provider = "belay"` and
+the following provider block:
+
+```toml
+[model_providers.belay]
+name = "Belay Router"
+base_url = "http://127.0.0.1:8788/codex"
+wire_api = "responses"
+requires_openai_auth = true   # keep your ChatGPT login / API key
+supports_websockets = false   # WebSocket frames would bypass inspection
+```
+
+Requests that carry a ChatGPT login go to `chatgpt.com/backend-api/codex`, and
+API-key requests go to `api.openai.com/v1`. Codex ignores provider settings in
+project-local config, so a repository cannot opt itself out.
+
+### Keeping it running
+
+The router is fail-closed: while it is down, a routed agent cannot reach its
+model API.
+
+| Command | Effect |
+|---|---|
+| `belay router serve` | Run the router in the foreground. |
+| `belay router serve --background` | Start it with no window and return once it listens, or say why it did not start (`--no-wait` returns at once). Logs to `~/.belay/router.log`, moved to `router.log.old` past 1 MB. Does nothing when a router already listens on the port. |
+| `belay router autostart enable` | Windows: start the router at logon with a per-user entry that runs `serve --background`. |
+| `belay router autostart disable` | Stop starting it at logon. A running router keeps running. |
+| `belay router autostart status` | Whether autostart is on, whether a router listens on the default port, and where its log is. |
+| `belay router autostart resume` | Run the logon entry now, if autostart is on. The desktop app runs this when it opens. |
+| `belay router watch` | Each decision as it happens: decision, mode, labels, where in the request, cached blocks and time (`--last N`, default 10; `--no-follow`; `--brief`). Read from the audit log; no content is shown. |
+| `belay router uninstall --agent claude-code\|codex` | Undo `install` (only what Belay set). Autostart stays on, since another agent may still use the router; `autostart disable` turns it off. |
+
+### Modes and options
+
+Options for `belay router serve`:
+
+| Flag | Effect |
+|---|---|
+| `--port <n>` | Listen port on `127.0.0.1` (default `8788`). Pass the same `--port` to `install`. |
+| `--profile balanced` (default) | Redact isolated values, private keys included. Block 3+ card numbers, a card number with its CVV, and 5+ national IDs. Fail closed: a request that can't be parsed or classified is blocked. |
+| `--profile strict` | Also block any financial or national-ID value. |
+| `--observe` | Classify and audit only. The original bytes are forwarded and nothing is blocked or restored. Same as `--profile observe`. |
+| `--restore secrets\|all\|none` | Which placeholders are put back in responses (default `secrets`: `SECRET.*` values and the owner's own identity). |
+| `--reject-count-tokens` | Answer `count_tokens` with 404 instead of redacting it. Claude Code then estimates locally. |
+| `--model <dir>` | Run belay-1 from this directory with the rules (needs a `belay-router` built with its `model` feature, as the installer's is). The directory holds the ONNX export and its `manifest.json`, and every file is SHA-256 checked. A directory given here or in `$BELAY_MODEL_DIR` must load, or the router refuses to start. Without either, the router tries belay-1 in the models folders (`belay model path` lists them; `$BELAY_MODELS_DIR` replaces them), then a copy in a `models` folder next to the router program; a copy that cannot load (a failed file check, no ONNX Runtime) is skipped with a warning, and if none loads the router runs rules only. ONNX Runtime (`onnxruntime.{dll,so,dylib}`) is looked for next to the model, then at `$ORT_DYLIB_PATH`, then next to the router program. `$BELAY_MODEL_DEVICE` picks `auto` (default: CUDA, then DirectML on Windows, then CPU), `cpu`, `cuda[:N]` or `directml[:N]`. |
+
+**A block lasts for the rest of the session.** Content the agent has read stays
+in its conversation history, so every later request carries it and is blocked
+the same way, whatever the agent retries. To go on, remove that turn (in Claude
+Code, `/rewind` to before it) or start a new conversation. A blocked block's
+values are never added to the session vault, so this does not change with
+retries or caching. Private keys are redacted rather than blocked for this
+reason: one `Read` of a key file used to end the session. The key leaves as
+`⟦BELAY:SECRET.PRIVATE_KEY:n⟧` and the audit row records it. The block is
+decided on the text with its keys replaced, so a key next to a card number and
+its CVV is still blocked.
+
+Each decision is appended to Belay's audit log (`event: "router/request"`), or
+to `~/.belay/router-audit.ndjson` when that log is not writable by your user.
+An entry records labels, offsets and an HMAC of each value under a local key,
+and never the raw content or credentials.
+
+> **Known limits (preview).** Anthropic's gateway guidance asks proxies to
+> "inspect without modifying". Redaction here is deterministic per session, but
+> it is still a body rewrite, so validate it with your own workload first.
+> Images, PDFs and `url`/`file` sources are audited as *uninspected* and passed
+> through. Proxying a subscription (Claude Pro/Max or ChatGPT) login through a
+> content-modifying proxy has not been cleared against either provider's
+> terms. A few Claude Code calls go straight to `api.anthropic.com`
+> regardless of `ANTHROPIC_BASE_URL`: the fast-mode check and the WebFetch
+> preflight (disable it with `skipWebFetchPreflight`).
+>
+> Claude Code sessions inside the Claude desktop app are not routed: the app
+> sets its own `ANTHROPIC_BASE_URL` for them, which wins over
+> `~/.claude/settings.json`. Claude Code started from a terminal is routed,
+> and Belay's hook gate still covers desktop-app sessions. The desktop app's
+> chat is not routed either.
+>
+> Autostart is Windows-only. Classification adds time to each request, most
+> on the first requests of a fresh session; repeated blocks are then answered
+> from the session cache.
+
 ## Platform support
 
 | Platform | CLI | Desktop app |
@@ -259,7 +459,9 @@ outright at the tool-call boundary before they execute.
 **Can an AI agent leak my API keys or `.env` secrets?**
 Not once protected — Belay's rule catalog denies reads/egress of secret-shaped strings
 and redacts them from tool output; honeypot canary files trigger a Critical verdict on
-any access.
+any access. A secret you paste into a prompt never passes through a tool call, so the
+hooks don't see it; the [Belay Router](#belay-router-preview) (preview) replaces it with
+a placeholder before the request leaves your machine.
 
 **Does Belay work with Claude Code, Cursor, Codex, Cline, and Gemini CLI?**
 Yes — see [Supported agents](#supported-agents) for the full list and how each is

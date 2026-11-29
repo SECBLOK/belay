@@ -91,6 +91,15 @@ export const setBootStart = (enabled: boolean): Promise<{ ok: boolean; pending: 
   isTauri()
     ? ipc.setBootStart(enabled)
     : Promise.reject(new Error("Start-on-boot is only available in the Belay desktop app."));
+// "Route Claude Code through Belay" (Belay Router). Desktop-only: it edits the
+// signed-in user's ~/.claude/settings.json and logon entry through `belay`.
+export type { RouterSetup } from "./ipc";
+export const getRouterSetup = (): Promise<ipc.RouterSetup> =>
+  isTauri() ? ipc.getRouterSetup() : Promise.resolve({ supported: false });
+export const setRouterSetup = (enabled: boolean): Promise<ipc.RouterSetup> =>
+  isTauri()
+    ? ipc.setRouterSetup(enabled)
+    : Promise.reject(new Error("Routing is only available in the Belay desktop app."));
 // Curated, rule-specific explanation carried from the daemon verdict
 // (Explain & Advise). All five fields are authored per-rule in the catalog.
 export interface Explain {

@@ -68,6 +68,18 @@ fn is_not_found(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(1060)
 }
 
+/// `ERROR_SERVICE_EXISTS` (1073): `create_service` on an upgrade or a repeated
+/// install. `register_service` then updates the existing service instead.
+fn is_already_registered(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(1073)
+}
+
+/// `ERROR_SERVICE_ALREADY_RUNNING` (1056): starting a service that runs is
+/// not a failure for an install that wants it running.
+fn is_already_running(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(1056)
+}
+
 define_windows_service!(ffi_service_main, service_main);
 
 /// SCM entrypoint (runs on a dispatcher worker thread). The launch arguments
@@ -186,8 +198,15 @@ pub fn run_dispatch() -> std::io::Result<()> {
 ///   non-crash exits: the systemd `Restart=on-failure` / launchd `KeepAlive`
 ///   analogue.
 ///
+/// An existing service (an upgrade, or a repeated install) is updated in
+/// place to this configuration rather than failing with
+/// `ERROR_SERVICE_EXISTS`. The installer stops the service before it replaces
+/// the files, so an upgrade must start it again here: before this, the
+/// create failed and the service stayed stopped after every upgrade.
+///
 /// Needs Administrator; on `ERROR_ACCESS_DENIED` the caller prints a
-/// "re-run as Administrator" hint. `start_now` mirrors `--enable`.
+/// "re-run as Administrator" hint. `start_now` mirrors `--enable`; starting a
+/// service that already runs is not an error.
 pub fn register_service(exe: &std::path::Path, start_now: bool) -> std::io::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
@@ -210,9 +229,16 @@ pub fn register_service(exe: &std::path::Path, start_now: bool) -> std::io::Resu
         account_password: None,
     };
 
-    let service = manager
-        .create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
-        .map_err(to_io)?;
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
+    let service = match manager.create_service(&info, access).map_err(to_io) {
+        Ok(service) => service,
+        Err(e) if is_already_registered(&e) => {
+            let service = manager.open_service(SERVICE_NAME, access).map_err(to_io)?;
+            service.change_config(&info).map_err(to_io)?;
+            service
+        }
+        Err(e) => return Err(e),
+    };
 
     // Best-effort keep-alive: restart 2 s after a failure, reset the failure
     // count after 60 s of health. Also restart on clean-but-unexpected exits.
@@ -228,7 +254,11 @@ pub fn register_service(exe: &std::path::Path, start_now: bool) -> std::io::Resu
     let _ = service.set_failure_actions_on_non_crash_failures(true);
 
     if start_now {
-        service.start::<&std::ffi::OsStr>(&[]).map_err(to_io)?;
+        match service.start::<&std::ffi::OsStr>(&[]).map_err(to_io) {
+            Ok(()) => {}
+            Err(e) if is_already_running(&e) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -282,4 +312,26 @@ pub fn deregister_service() -> std::io::Result<()> {
 
     service.delete().map_err(to_io)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(code: i32) -> std::io::Error {
+        std::io::Error::from_raw_os_error(code)
+    }
+
+    #[test]
+    fn an_existing_service_is_updated_and_a_running_one_is_not_an_error() {
+        assert!(is_already_registered(&os(1073)));
+        assert!(is_already_running(&os(1056)));
+        for other in [5, 1060, 1062] {
+            assert!(!is_already_registered(&os(other)), "{other}");
+            assert!(!is_already_running(&os(other)), "{other}");
+        }
+        // A winapi error keeps its code through to_io, which these checks rely on.
+        let wrapped = to_io(windows_service::Error::Winapi(os(1073)));
+        assert!(is_already_registered(&wrapped));
+    }
 }

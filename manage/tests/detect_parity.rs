@@ -51,11 +51,13 @@ fn plant_detect_home(base: &Path) {
 /// config) and cursor `~/.cursor/hooks.json` (native Cursor Hooks, not mcp-proxy).
 /// This is an intentional correctness divergence from the old Python behaviour.
 fn golden_detect_lines(home: &Path) -> Vec<String> {
-    let h = home.to_str().unwrap();
+    // Joined the way `detect` joins them, so the separator is the platform's
+    // (a hard-coded `/` failed on Windows, where detect prints `\`).
+    let p = |rel: &str| rel.split('/').fold(home.to_path_buf(), |acc, part| acc.join(part)).to_str().unwrap().to_string();
     vec![
-        format!("\u{2022} claude-code  settings=['{h}/.claude/settings.json']  risky=['bypassPermissions']"),
-        format!("\u{2022} codex  settings=['{h}/.codex/hooks.json']  risky=['danger-full-access']"),
-        format!("\u{2022} cursor  settings=['{h}/.cursor/hooks.json']  risky=[]"),
+        format!("\u{2022} claude-code  settings=['{}']  risky=['bypassPermissions']", p(".claude/settings.json")),
+        format!("\u{2022} codex  settings=['{}']  risky=['danger-full-access']", p(".codex/hooks.json")),
+        format!("\u{2022} cursor  settings=['{}']  risky=[]", p(".cursor/hooks.json")),
     ]
 }
 

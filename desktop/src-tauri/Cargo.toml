@@ -6,6 +6,11 @@ edition = "2021"
 # `belay` binary, so it is AGPL by combination.
 license = "AGPL-3.0-or-later"
 
+# Its own workspace root (the repo root excludes it, and it keeps its own
+# lockfile). Without this, cargo looks further up for a workspace when the
+# checkout sits inside another one, e.g. a git worktree under .claude/worktrees.
+[workspace]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [], optional = true }
 

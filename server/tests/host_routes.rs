@@ -17,12 +17,33 @@ use tower::ServiceExt;
 // its guard is also Send, so a multi-thread test runtime is fine.
 static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
+/// Point every root the server reads at `dir`: `HOME` (home and data dir on
+/// Unix) and, on Windows, `USERPROFILE` and `ProgramData` (the data dir there:
+/// host config, quarantine, audit log). Setting `HOME` alone left these tests
+/// reading the machine's REAL Belay config and quarantine on Windows, and the
+/// quarantine test deleting through the real quarantine API (found 2026-11-27).
+///
+/// It also points `BELAY_SOCK` at an address nothing listens on. On Windows the
+/// daemon is a named pipe, `\\.\pipe\<basename of the socket path>`, the same
+/// name whatever the data dir is: with only the dirs redirected, the "daemon
+/// down" tests reached a REAL running Belay service and one of them added an
+/// egress rule to it (found 2026-11-28).
+fn sandbox_home(dir: &std::path::Path) {
+    std::env::set_var("HOME", dir);
+    #[cfg(windows)]
+    {
+        std::env::set_var("USERPROFILE", dir);
+        std::env::set_var("ProgramData", dir);
+    }
+    std::env::set_var("BELAY_SOCK", dir.join(format!("belayd-test-{}.sock", std::process::id())));
+}
+
 /// Isolate HOME so the daemon socket path resolves to an empty tmp dir (no real
 /// daemon), forcing the fail-soft default branch in every proxy route.
 fn make_app() -> axum::Router {
     let tmp = std::env::temp_dir().join(format!("host-routes-test-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).ok();
-    std::env::set_var("HOME", &tmp);
+    sandbox_home(&tmp);
     create_app(AppState::test())
 }
 
@@ -64,7 +85,7 @@ fn make_app_isolated(tag: &str) -> axum::Router {
     let tmp = std::env::temp_dir().join(format!("host-routes-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).ok();
-    std::env::set_var("HOME", &tmp);
+    sandbox_home(&tmp);
     create_app(AppState::test())
 }
 
@@ -265,9 +286,14 @@ async fn unban_proxy_returns_503_when_daemon_down() {
 async fn quarantine_delete_and_restore_work_without_daemon() {
     let _g = ENV_LOCK.lock().await;
     let app = make_app_isolated("quar-mut");
-    // Seed a fake quarantined file under the isolated HOME.
-    let qdir =
-        std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".belay/quarantine");
+    // Seed a fake quarantined file in the (sandboxed) quarantine dir, resolved
+    // the way the server resolves it rather than assuming the Unix layout.
+    let qdir = belayd::host_config::quarantine_dir();
+    assert!(
+        qdir.starts_with(std::env::temp_dir()),
+        "refusing to touch a quarantine dir outside the sandbox: {}",
+        qdir.display()
+    );
     std::fs::create_dir_all(&qdir).unwrap();
     std::fs::write(qdir.join("badfile"), b"x").unwrap();
 
@@ -310,7 +336,13 @@ async fn host_scan_eicar_returns_malicious_finding() {
         b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
     )
     .unwrap();
-    std::env::set_var("HOME", tmp.path());
+    // Real-time antivirus removes or locks the EICAR sample as soon as it is
+    // written; then there is nothing to find and no scanner bug to report.
+    if !std::fs::read(&eicar_path).is_ok_and(|b| !b.is_empty()) {
+        eprintln!("SKIPPED: antivirus removed or locked the test sample {}", eicar_path.display());
+        return;
+    }
+    sandbox_home(tmp.path());
 
     let app = create_app(AppState::test());
     let req = Request::builder()

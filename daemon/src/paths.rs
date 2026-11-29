@@ -44,6 +44,37 @@ pub(crate) fn layout(base: &Path) -> Layout {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// The belay-1 models folder chosen with `BELAY_MODELS_DIR` (e.g. on a drive
+/// other than the system drive): `Ok(None)` when unset or empty. It must be an
+/// absolute folder below a drive root / `/`, because the self-tamper guard
+/// protects everything under it; a root or a relative path is an error rather
+/// than a silent fall-back to the default folder.
+pub fn models_dir_setting() -> Result<Option<PathBuf>, String> {
+    parse_models_dir(std::env::var_os("BELAY_MODELS_DIR").as_deref())
+}
+
+/// [`models_dir_setting`] when it is valid, else `None` (for the guard, which
+/// must never fail).
+pub fn models_dir_override() -> Option<PathBuf> {
+    models_dir_setting().ok().flatten()
+}
+
+fn parse_models_dir(v: Option<&std::ffi::OsStr>) -> Result<Option<PathBuf>, String> {
+    let Some(v) = v.filter(|v| !v.is_empty()) else { return Ok(None) };
+    let p = PathBuf::from(v);
+    let named = p.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
+    // `\models` on Windows has a root but no drive: absolute only by drive-relative rules
+    let drive_ok = !cfg!(windows) || p.components().any(|c| matches!(c, std::path::Component::Prefix(_)));
+    if !p.is_absolute() || !drive_ok || named == 0 {
+        return Err(format!(
+            "BELAY_MODELS_DIR={}: expected an absolute folder below the drive root, e.g. {}",
+            p.display(),
+            if cfg!(windows) { r"M:\Belay\models" } else { "/data/belay/models" }
+        ));
+    }
+    Ok(Some(p))
+}
+
 /// Root data directory for Belay.
 ///
 /// * **Windows** – `%PROGRAMDATA%\Belay`  (falls back to `C:\ProgramData\Belay`)
@@ -140,6 +171,19 @@ pub fn migrate_legacy_data_dir(home: &Path) -> std::io::Result<MigrationOutcome>
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn models_dir_setting_takes_absolute_folders_only() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_models_dir(None), Ok(None));
+        assert_eq!(parse_models_dir(Some(OsStr::new(""))), Ok(None));
+        let good = if cfg!(windows) { r"M:\Belay\models" } else { "/data/belay/models" };
+        assert_eq!(parse_models_dir(Some(OsStr::new(good))), Ok(Some(PathBuf::from(good))));
+        let bad: &[&str] = if cfg!(windows) { &[r"M:\", "M:", r"\models", "models", r"..\models"] } else { &["/", "models", "./models"] };
+        for b in bad {
+            assert!(parse_models_dir(Some(OsStr::new(b))).is_err(), "{b} must be refused");
+        }
+    }
 
     /// The BELAY_SOCK override is returned verbatim. Tests the pure
     /// resolver so it never mutates the process-global env var (which would

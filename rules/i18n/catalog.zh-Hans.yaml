@@ -213,6 +213,14 @@ rules:
     why_risky: 篡改代理配置可能把它重定向到恶意服务器、禁用防护措施，或劫持它的运行方式。
     normal_use: 罕见，且通常是由你通过工具自己的设置界面完成的。
     suggested_action: 除非你在有意亲自重新配置那个工具，否则请拒绝。
+  tamper.agent_config_shell_write:
+    src_sha: b1ce70291bb64107
+    reason: 修改代理配置（hooks/apiKeyHelper/base-url）
+    summary: 这会更改一个 AI 代理的配置，或一个受保护的 Belay 文件。
+    what: 它尝试写入代理设置、一个 API 密钥辅助程序、一个 base-url，或一个受保护的文件。
+    why_risky: 篡改代理配置可能把它重定向到恶意服务器、禁用防护措施，或劫持它的运行方式。
+    normal_use: 罕见，且通常是由你通过工具自己的设置界面完成的。
+    suggested_action: 除非你在有意亲自重新配置那个工具，否则请拒绝。
   secrets.sensitive_path:
     src_sha: c395b1b475ad96e9
     reason: 读取敏感凭据文件

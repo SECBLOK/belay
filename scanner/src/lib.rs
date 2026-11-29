@@ -308,6 +308,9 @@ mod tests {
             br"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
         )
         .unwrap();
+        if !crate::analyzers::malware::sample_survived(&dir.path().join("sample.txt")) {
+            return;
+        }
         let target = dir.path().to_str().unwrap();
 
         let no_malware = super::run_scan_opts(target, &[], false);

@@ -118,6 +118,19 @@ pub fn effective_calls(server_name: &str, params: &Value) -> Vec<ToolCall> {
                 });
             }
         }
+        // The arguments as themselves, for rules about the MCP call's SHAPE
+        // rather than about a command it carries (`mcp.indirection`: a
+        // `tool_name`/`execute_tool` key naming another tool to run). Wrapped
+        // so a `path`/`file_path` argument cannot become the whole haystack
+        // (rules.rs matches a non-Bash call on that field when present). Only
+        // when some argument carries text: with none there is nothing to match.
+        if leaves.iter().any(|s| !s.is_empty()) {
+            calls.push(ToolCall {
+                session: server_name.to_string(),
+                tool: MCP_ARGUMENTS_TOOL.to_string(),
+                input: json!({ "arguments": args }),
+            });
+        }
         for leaf in leaves.iter().take(MAX_URLS) {
             if leaf.starts_with("http://") || leaf.starts_with("https://") {
                 calls.push(ToolCall {
@@ -184,6 +197,10 @@ const MAX_HAYSTACK: usize = 16 * 1024;
 const MAX_DEPTH: usize = 8;
 const MAX_LEAVES: usize = 256;
 const MAX_URLS: usize = 16;
+
+/// Pseudo-tool name for an MCP call's arguments, judged as themselves (see
+/// `effective_calls`). Catalog rules list it in `applies_to`.
+pub const MCP_ARGUMENTS_TOOL: &str = "McpArguments";
 
 /// Recursively collect non-empty string leaves from a JSON value (depth- and
 /// count-capped) so payloads in any field/nesting can be inspected.

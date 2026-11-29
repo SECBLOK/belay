@@ -89,3 +89,24 @@ it("clears the error once a later load succeeds", async () => {
   await waitFor(() => expect(screen.getByText("Actions monitored")).toBeTruthy());
   expect(screen.queryByText(/Could not load your protection status/i)).toBeNull();
 });
+
+// On launch the app replays up to 500 past audit rows as live events, and
+// each load re-reads the whole audit log (about 270 ms on a 56 MB log). One
+// load per event kept the counters empty for over 15 seconds after the app
+// opened. A burst must cost at most the load in flight plus one rerun.
+it("loads at most twice for a burst of audit events", async () => {
+  let fire: (row: unknown) => void = () => {};
+  streamAudit.mockImplementation((cb: (row: unknown) => void) => { fire = cb; return () => {}; });
+  let finish: () => void = () => {};
+  getPosture.mockImplementationOnce(
+    () => new Promise((res) => { finish = () => res(POSTURE_OK); }),
+  );
+  render(<Posture />);
+  await waitFor(() => expect(getPosture).toHaveBeenCalledTimes(1));
+
+  for (let i = 0; i < 500; i++) fire({ ts: "2026-11-29T00:00:00Z", tool: "Bash", verdict: "allow" });
+  finish();
+  await waitFor(() => expect(screen.getByText("Actions monitored")).toBeTruthy());
+  await new Promise((r) => setTimeout(r, 0));
+  expect(getPosture).toHaveBeenCalledTimes(2);
+});

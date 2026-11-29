@@ -111,6 +111,9 @@ pub fn block_exe(exe_path: &str) -> io::Result<u64> {
         .chain(std::iter::once(0))
         .collect();
 
+    // FWPM_FILTER0 nests structs and a union (displayData, action); setting
+    // the fields one by one after Default reads clearer than a nested literal.
+    #[allow(clippy::field_reassign_with_default)]
     let mut add_at = |layer: GUID| -> io::Result<u64> {
         let mut filter = FWPM_FILTER0::default();
         filter.layerKey = layer;

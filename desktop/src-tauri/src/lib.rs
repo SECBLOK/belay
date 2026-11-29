@@ -299,6 +299,9 @@ pub fn run() {
             // Ensure the resident daemon is running so host features work on a
             // fresh launch instead of erroring with "daemon is not running".
             tauri::async_runtime::spawn(commands::ensure_daemon());
+            // Bring the router back after an upgrade stopped it (only when
+            // its autostart is on; a running router is left alone).
+            tauri::async_runtime::spawn(commands::resume_router());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -340,6 +343,9 @@ pub fn run() {
             // Boot-start (autostart) toggle - tray popover + dashboard.
             commands::get_boot_start,
             commands::set_boot_start,
+            // "Route Claude Code through Belay" switch (belay router install/uninstall).
+            commands::get_router_setup,
+            commands::set_router_setup,
             // In-app updater (check + signature-verified install).
             commands::check_update,
             commands::install_update,

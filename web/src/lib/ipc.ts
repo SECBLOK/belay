@@ -81,6 +81,24 @@ export const getBootStart = (): Promise<{ enabled: boolean; supported: boolean }
 export const setBootStart = (enabled: boolean): Promise<{ ok: boolean; pending: boolean }> =>
   invoke("set_boot_start", { enabled });
 
+// "Route Claude Code through Belay" switch. get runs `belay router status
+// --json` (read-only); set runs `belay router install|uninstall --agent
+// claude-code` as the signed-in user and resolves to the new state, or
+// rejects with belay's error (e.g. another ANTHROPIC_BASE_URL is set).
+export interface RouterSetup {
+  supported: boolean;
+  routed?: boolean;
+  other_base_url?: string | null;
+  error?: string | null;
+  codex_routed?: boolean;
+  autostart?: boolean;
+  running?: boolean;
+  port?: number;
+}
+export const getRouterSetup = (): Promise<RouterSetup> => invoke("get_router_setup");
+export const setRouterSetup = (enabled: boolean): Promise<RouterSetup> =>
+  invoke("set_router_setup", { enabled });
+
 // A hung `invoke` (e.g. the daemon accepted the connection but never replies —
 // `uds::request` has no read timeout) must NOT leave the UI spinning forever.
 // Race every AI IPC read against a fallback so the panel always settles into a

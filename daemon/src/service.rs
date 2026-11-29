@@ -92,12 +92,38 @@ pub fn windows_service_spec(exe: &str, _user: &str) -> (String, Vec<String>) {
 /// has arbitrary code execution as the same user. That is a standing property of
 /// the product, not a claim this function makes.
 pub fn is_self_tamper(path: &str) -> bool {
+    is_self_tamper_in(path, crate::paths::models_dir_override().as_deref())
+}
+
+/// `dir` normalized for comparison: forward slashes, no trailing slash, lower case
+/// (Windows paths are case-insensitive; on Unix this only widens the guard).
+pub(crate) fn norm_dir(dir: &std::path::Path) -> String {
+    dir.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// [`is_self_tamper`] with the `BELAY_MODELS_DIR` folder passed in (testable
+/// without touching the process environment).
+pub(crate) fn is_self_tamper_in(path: &str, models_dir: Option<&std::path::Path>) -> bool {
     let p = path.replace('\\', "/");
+    // The models folder chosen with BELAY_MODELS_DIR (e.g. on another drive).
+    if let Some(d) = models_dir {
+        let (d, lp) = (norm_dir(d), p.to_ascii_lowercase());
+        if !d.is_empty() && (lp.trim_end_matches('/') == d || lp.starts_with(&format!("{d}/"))) {
+            return true;
+        }
+    }
     let f = p.rsplit('/').next().unwrap_or(&p);
     if matches!(f, "belayd" | "belay" | "belayd.exe" | "belay.exe")
         || p.ends_with("rules/catalog.yaml")
         || p.ends_with("audit.ndjson")
     {
+        return true;
+    }
+    // The belay-1 model folder `belay model pull` falls back to: the user's
+    // ~/.belay/models (outside the data directory on Windows). Swapping the
+    // weights or the calibration would change what the router lets through.
+    let lower = p.to_ascii_lowercase();
+    if lower.contains("/.belay/models/") || lower.trim_end_matches('/').ends_with("/.belay/models") {
         return true;
     }
     // Anything inside the daemon's own data directory.
@@ -125,6 +151,43 @@ mod tests {
         assert!(is_self_tamper("C:\\Program Files\\Belay\\belay.exe"));
         assert!(is_self_tamper("/home/u/proj/rules/catalog.yaml"));
         assert!(is_self_tamper("/anywhere/audit.ndjson"));
+    }
+
+    /// A models folder chosen with BELAY_MODELS_DIR (here on another drive) is
+    /// protected as a whole, in any case and slash style; its neighbours are not.
+    #[test]
+    fn is_self_tamper_covers_the_models_dir_setting() {
+        let d = Some(std::path::Path::new(r"M:\Belay\models"));
+        for p in [
+            r"M:\Belay\models\belay-1\model.onnx",
+            "M:/Belay/models/belay-1/calibration.json",
+            r"m:\belay\MODELS\belay-1",
+            r"M:\Belay\models",
+            r"M:\Belay\models\",
+        ] {
+            assert!(is_self_tamper_in(p, d), "{p} must be protected");
+        }
+        for p in [r"M:\Belay\models-old\x", r"M:\Belay\model.onnx", r"M:\Projects\models\belay-1\model.onnx"] {
+            assert!(!is_self_tamper_in(p, d), "{p} must not be protected");
+        }
+        assert!(!is_self_tamper_in(r"M:\Belay\models\belay-1\model.onnx", None));
+    }
+
+    /// The model folder in the user's ~/.belay (where `belay model pull`
+    /// installs without write access to the data directory) on any OS.
+    #[test]
+    fn is_self_tamper_covers_the_user_model_folder() {
+        for p in [
+            "/home/u/.belay/models/belay-1/model.onnx",
+            "/home/u/.belay/models/belay-1/calibration.json",
+            "/home/u/.belay/models",
+            r"C:\Users\u\.belay\models\belay-1\manifest.json",
+            r"C:\Users\u\.Belay\Models\belay-1",
+        ] {
+            assert!(is_self_tamper(p), "{p} must be self-tamper protected");
+        }
+        assert!(!is_self_tamper("/home/u/projects/models/belay-1/model.onnx"));
+        assert!(!is_self_tamper("/home/u/.belay-models/x"));
     }
 
     /// Regression: every one of these lives in the daemon's own data directory

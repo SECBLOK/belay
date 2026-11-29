@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { AreaChart, Area, ResponsiveContainer } from "recharts";
 import { getFindings, streamAudit, type Finding } from "../lib/api";
+import { coalesce } from "../lib/coalesce";
 import { C, useChartReflow, ago, VERDICT_C, severityOf, categoryOf, SEV_LABEL } from "../components/dash";
 import { humanizeRule, describeAction, verdictWord } from "../lib/humanize";
 import { Trans, useLingui } from "@lingui/react/macro";
@@ -69,12 +70,13 @@ export default function Findings() {
     let live = true;
     // A later success clears the error, so a transient blip does not strand
     // the tab; a persistent failure keeps saying so rather than rendering an
-    // ambiguous "no findings".
-    const load = () => getFindings()
+    // ambiguous "no findings". Coalesced: each load re-reads the whole audit
+    // log, so a burst of events (the launch replay) costs at most two.
+    const load = coalesce(() => getFindings()
       .then((d) => { if (live) { setRows(Array.isArray(d) ? d : []); setErr(null); } })
       .catch((e: unknown) => {
         if (live) setErr(String((e as { message?: string })?.message ?? e));
-      });
+      }));
     load();
     const stop = streamAudit(() => load());
     return () => { live = false; stop(); };

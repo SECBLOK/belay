@@ -120,23 +120,41 @@ impl EtwSession {
         // and correctly aligned (Vec<u8> from vec! is suitably aligned for the
         // POD struct we zero-init and only write scalar fields of).
         let props = props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-        unsafe {
-            (*props).Wnode.BufferSize = total as u32;
-            (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-            (*props).Wnode.ClientContext = 1; // QPC clock
-            (*props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-            (*props).LoggerNameOffset = props_size as u32;
-        }
+        let init = |buf: &mut Vec<u8>| {
+            buf.fill(0);
+            let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+            unsafe {
+                (*props).Wnode.BufferSize = total as u32;
+                (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+                (*props).Wnode.ClientContext = 1; // QPC clock
+                (*props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+                (*props).LoggerNameOffset = props_size as u32;
+            }
+        };
+        init(&mut props_buf);
 
         let mut control = CONTROLTRACE_HANDLE::default();
         // SAFETY: verified StartTraceW signature; name_w is NUL-terminated.
-        let err = unsafe {
+        let mut err = unsafe {
             StartTraceW(
                 &mut control,
                 PCWSTR(name_w.as_ptr()),
-                props as *mut EVENT_TRACE_PROPERTIES,
+                props,
             )
         };
+        if replaces_stale_session(err.0) {
+            // A session with this name outlives a daemon that did not stop it
+            // (the installer force-closes the old service on an upgrade), and
+            // then nothing reads it. Stop it by name and start a fresh one.
+            // An administrator running a second daemon by hand would take the
+            // session from the service this way; that daemon then exits on the
+            // pipe, which the service holds.
+            stop_session_by_name(&name_w);
+            init(&mut props_buf);
+            // SAFETY: as above; `props` still points into `props_buf`, which
+            // `init` refilled in place without reallocating.
+            err = unsafe { StartTraceW(&mut control, PCWSTR(name_w.as_ptr()), props) };
+        }
         if err.is_err() {
             return Err(std::io::Error::from_raw_os_error(err.0 as i32));
         }
@@ -162,7 +180,7 @@ impl EtwSession {
                     ControlTraceW(
                         control,
                         PCWSTR(name_w.as_ptr()),
-                        props as *mut EVENT_TRACE_PROPERTIES,
+                        props,
                         EVENT_TRACE_CONTROL_STOP,
                     )
                 };
@@ -180,6 +198,9 @@ impl EtwSession {
     /// Open the trace and pump `ProcessTrace` until `shutdown` is set. Blocks the
     /// calling thread (spawn it, like the eBPF drain loop). Each record forwards a
     /// [`RawEtwRecord`] to `tx`.
+    // EVENT_TRACE_LOGFILEW's fields include two unions (Anonymous1/2); setting
+    // them one by one after Default reads far clearer than a nested literal.
+    #[allow(clippy::field_reassign_with_default)]
     pub fn run(self, tx: Sender<RawEtwRecord>, shutdown: Arc<AtomicBool>) {
         let ctx = Box::new(CallbackCtx { tx });
         let ctx_ptr = Box::into_raw(ctx);
@@ -236,3 +257,45 @@ impl EtwSession {
 /// `OpenTraceW` returns this sentinel handle value on failure
 /// (INVALID_HANDLE_VALUE / u64::MAX).
 const INVALID_PROCESSTRACE: u64 = u64::MAX;
+
+/// `ERROR_ALREADY_EXISTS` (183) from `StartTraceW`: a session with Belay's
+/// name is still running, left by a daemon that was killed.
+fn replaces_stale_session(start_error: u32) -> bool {
+    start_error == 183
+}
+
+/// Stop the session called `name_w` (NUL-terminated), whoever started it.
+/// Best-effort: a failure leaves `open` to report the second start's error.
+fn stop_session_by_name(name_w: &[u16]) {
+    // ControlTraceW writes the session's properties back, including its name,
+    // so the buffer has room for the name after the struct, as for a start.
+    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+    let total = props_size + name_w.len() * 2;
+    let mut buf = vec![0u8; total];
+    let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+    // SAFETY: `buf` is `total` bytes and outlives the call; a zero handle with
+    // a NUL-terminated name selects the session by name.
+    unsafe {
+        (*props).Wnode.BufferSize = total as u32;
+        (*props).LoggerNameOffset = props_size as u32;
+        let _ = ControlTraceW(
+            CONTROLTRACE_HANDLE::default(),
+            PCWSTR(name_w.as_ptr()),
+            props,
+            EVENT_TRACE_CONTROL_STOP,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_existing_session_is_replaced() {
+        assert!(replaces_stale_session(183));
+        for other in [0, 5, 87, 1450] {
+            assert!(!replaces_stale_session(other), "{other}");
+        }
+    }
+}

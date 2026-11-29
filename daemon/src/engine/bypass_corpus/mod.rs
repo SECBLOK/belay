@@ -17,6 +17,8 @@
 //! - `data_region_masking`    — classifier must-deny verification (sh -c, the carve-out, depth-0) — must NOT over-mask
 //! - `execution_context`      — forward-looking: needs branch/session state, not text
 //! - `powershell_alias`       — PowerShell built-in cmdlet aliases for Remove-Item (rm/del/erase/rd/rmdir), force-optional bare-drive-root
+//! - `powershell_destructive` — PowerShell/cmd delete targets (profile folder, drive root, `$env:HOMEDRIVE`), `del /s /q`, Format-Volume/Clear-Disk/format
+//! - `pipe_to_interpreter`    — `echo`/`printf`/`Write-Output` text piped into a shell or interpreter (`| sh`, `| iex`, `| cmd`)
 //! - `ransomware_hallmarks`   — vssadmin/wmic shadowcopy/bcdedit/cipher anti-recovery commands
 //! - `system_abuse`           — fork bombs (POSIX self-pipe, Windows batch `%0|%0`) + raw-disk-device writes (`dd`/redirect to `/dev/sd*` etc.)
 //!
@@ -59,7 +61,9 @@ mod inline_interpreter;
 mod line_continuation;
 mod long_flag_and_multi_arg;
 mod path_normalization;
+mod pipe_to_interpreter;
 mod powershell_alias;
+mod powershell_destructive;
 mod quoting;
 mod ransomware_hallmarks;
 mod script_file;
@@ -118,6 +122,8 @@ const ALL_BUCKETS: &[&[Case]] = &[
     data_region_masking::CASES,
     execution_context::CASES,
     powershell_alias::CASES,
+    powershell_destructive::CASES,
+    pipe_to_interpreter::CASES,
     ransomware_hallmarks::CASES,
     system_abuse::CASES,
 ];

@@ -100,8 +100,9 @@ pub fn run(home: Option<&Path>) -> ExitCode {
 /// intentional — `id_rsa` will emit findings for both the `"id_rsa"` pattern
 /// and the `"id_*"` wildcard, just as Python's `pathlib.Path.glob` does.
 // `findings` is only written inside the `#[cfg(unix)]` mode-based check below;
-// on non-Unix (NTFS ACL model) this produces no finding, so the param is unused there.
-#[cfg_attr(not(unix), allow(unused_variables))]
+// on non-Unix (NTFS ACL model) this produces no finding, so the param is unused there
+// (and clippy, seeing no push, would ask for a slice).
+#[cfg_attr(not(unix), allow(unused_variables, clippy::ptr_arg))]
 fn check_ssh_keys(home_dir: &Path, findings: &mut Vec<Finding>) {
     let ssh_dir = home_dir.join(".ssh");
     if !ssh_dir.is_dir() {

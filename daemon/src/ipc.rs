@@ -2628,8 +2628,13 @@ mod tests {
     /// Rather than restore the operator's REAL locale (touching the live config),
     /// point `$HOME` at a fresh tempdir for the test's duration: fully isolated,
     /// nothing real to restore, and the tempdir is torn down on drop.
+    /// The variables `skills::set_test_home` points at the sandbox; all are
+    /// restored on drop (on Windows the locale lives under `ProgramData`, so
+    /// sandboxing `HOME` alone wrote the operator's real locale file).
+    const SANDBOXED_VARS: [&str; 3] = ["HOME", "USERPROFILE", "ProgramData"];
+
     struct HomeSandbox {
-        original_home: Option<std::ffi::OsString>,
+        originals: Vec<(&'static str, Option<std::ffi::OsString>)>,
         _tmp: tempfile::TempDir,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
@@ -2640,17 +2645,19 @@ mod tests {
             let _lock = crate::skills::HOME_ENV_LOCK
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let original_home = std::env::var_os("HOME");
+            let originals = SANDBOXED_VARS.iter().map(|v| (*v, std::env::var_os(v))).collect();
             let tmp = tempfile::tempdir().expect("tempdir");
-            std::env::set_var("HOME", tmp.path());
-            HomeSandbox { original_home, _tmp: tmp, _lock }
+            crate::skills::set_test_home(tmp.path());
+            HomeSandbox { originals, _tmp: tmp, _lock }
         }
     }
     impl Drop for HomeSandbox {
         fn drop(&mut self) {
-            match &self.original_home {
-                Some(h) => std::env::set_var("HOME", h),
-                None => std::env::remove_var("HOME"),
+            for (var, value) in &self.originals {
+                match value {
+                    Some(v) => std::env::set_var(var, v),
+                    None => std::env::remove_var(var),
+                }
             }
         }
     }

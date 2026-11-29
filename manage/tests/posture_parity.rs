@@ -13,6 +13,11 @@
 //!      `~/.claude/x.json` containing `"host": "0.0.0.0"`.
 //!   2. Clean home: none of the above → Rust finds nothing (Python printed
 //!      "Posture OK: no issues found.").
+//!
+//! Unix only: the planted finding is a Unix file mode, which `check_posture`
+//! only inspects on Unix (NTFS uses ACLs), and the test sets it with
+//! `PermissionsExt`, so the file did not compile on Windows at all.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

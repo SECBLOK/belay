@@ -47,6 +47,23 @@ pub fn home_dir() -> std::path::PathBuf {
 #[cfg(test)]
 pub(crate) static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Test-only: point every root a test can reach at `dir` — `HOME` (the home
+/// and data directory on Unix), and on Windows `USERPROFILE` ([`home_dir`])
+/// and `ProgramData` (`paths::data_dir`, i.e. the audit log, host config,
+/// quarantine and locale). Setting `HOME` alone sandboxed nothing on
+/// Windows: tests wrote `skill/detected` rows into the machine's real
+/// `C:\ProgramData\Belay\audit.ndjson` and then counted them, so they failed
+/// on every run after the first (found 2026-11-27). Hold [`HOME_ENV_LOCK`].
+#[cfg(test)]
+pub(crate) fn set_test_home(dir: &Path) {
+    std::env::set_var("HOME", dir);
+    #[cfg(windows)]
+    {
+        std::env::set_var("USERPROFILE", dir);
+        std::env::set_var("ProgramData", dir);
+    }
+}
+
 /// Operator re-approval: snapshot the skill's CURRENT manifest as its approved
 /// baseline (moving the baseline on purpose — the "yes, this update is fine"
 /// action behind `belay skill-approve`). Returns the baseline permission list.
@@ -65,7 +82,7 @@ mod tests {
     fn approve_sets_operator_baseline_and_returns_perms() {
         let _home_guard = crate::skills::HOME_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", tmp.path());
+        crate::skills::set_test_home(tmp.path());
         let dir = tmp.path().join("proj/.claude/skills/appr");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("SKILL.md"),
@@ -79,7 +96,7 @@ mod tests {
     fn approve_errs_without_a_manifest() {
         let _home_guard = crate::skills::HOME_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", tmp.path());
+        crate::skills::set_test_home(tmp.path());
         let dir = tmp.path().join("proj/.claude/skills/nomani");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), "no frontmatter here").unwrap();

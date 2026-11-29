@@ -347,7 +347,7 @@ async fn daemon_request(frame: &Value) -> std::io::Result<Value> {
         Ok(serde_json::from_slice(&buf)?)
     })
     .await
-    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    .map_err(std::io::Error::other)?;
 
     result
 }

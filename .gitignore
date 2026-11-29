@@ -39,3 +39,6 @@ TODO.md
 
 web/dist-console
 brand-preview/
+
+# belay-1 model staged by scripts/build-windows-installer.ps1 (private; never commit)
+desktop/src-tauri/models-staging/

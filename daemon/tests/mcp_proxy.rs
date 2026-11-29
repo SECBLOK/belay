@@ -75,7 +75,8 @@ fn effective_calls_base_call_plus_catch_all_for_arbitrary_fields() {
 fn effective_calls_command_adds_bash() {
     let params = json!({"name": "shell", "arguments": {"command": "ls -la"}});
     let calls = effective_calls("srv", &params);
-    assert_eq!(calls.len(), 2);
+    // +1: the arguments as themselves (McpArguments), see mcp_proxy::effective_calls.
+    assert_eq!(calls.len(), 3);
     assert_eq!(calls[1].tool, "Bash");
     assert_eq!(calls[1].input, json!({"command": "ls -la"}));
 }
@@ -84,7 +85,8 @@ fn effective_calls_command_adds_bash() {
 fn effective_calls_cmd_key_also_adds_bash() {
     let params = json!({"name": "shell", "arguments": {"cmd": "whoami"}});
     let calls = effective_calls("srv", &params);
-    assert_eq!(calls.len(), 2);
+    // +1: the arguments as themselves (McpArguments), see mcp_proxy::effective_calls.
+    assert_eq!(calls.len(), 3);
     assert_eq!(calls[1].tool, "Bash");
     assert_eq!(calls[1].input, json!({"command": "whoami"}));
 }
@@ -93,7 +95,8 @@ fn effective_calls_cmd_key_also_adds_bash() {
 fn effective_calls_path_adds_read() {
     let params = json!({"name": "reader", "arguments": {"path": "/etc/passwd"}});
     let calls = effective_calls("srv", &params);
-    assert_eq!(calls.len(), 2);
+    // +1: the arguments as themselves (McpArguments), see mcp_proxy::effective_calls.
+    assert_eq!(calls.len(), 3);
     assert_eq!(calls[1].tool, "Read");
     assert_eq!(calls[1].input, json!({"file_path": "/etc/passwd"}));
 }
@@ -103,7 +106,8 @@ fn effective_calls_file_path_and_file_keys_add_read() {
     for key in ["file_path", "file"] {
         let params = json!({"name": "reader", "arguments": {key: "/tmp/x"}});
         let calls = effective_calls("srv", &params);
-        assert_eq!(calls.len(), 2, "key {key} should add a Read call");
+        // +1: the arguments as themselves (McpArguments), see mcp_proxy::effective_calls.
+        assert_eq!(calls.len(), 3, "key {key} should add a Read call");
         assert_eq!(calls[1].tool, "Read");
         assert_eq!(calls[1].input, json!({"file_path": "/tmp/x"}));
     }
@@ -124,7 +128,8 @@ fn effective_calls_empty_strings_add_nothing() {
 fn effective_calls_command_and_path_add_both() {
     let params = json!({"name": "x", "arguments": {"command": "ls", "path": "/etc/hosts"}});
     let calls = effective_calls("srv", &params);
-    assert_eq!(calls.len(), 3);
+    // +1: the arguments as themselves (McpArguments), see mcp_proxy::effective_calls.
+    assert_eq!(calls.len(), 4);
     assert_eq!(calls[1].tool, "Bash");
     assert_eq!(calls[2].tool, "Read");
 }
@@ -135,6 +140,28 @@ fn effective_calls_non_string_command_ignored() {
     let params = json!({"name": "x", "arguments": {"command": 42}});
     let calls = effective_calls("srv", &params);
     assert_eq!(calls.len(), 1);
+}
+
+/// A stand-in MCP server that echoes each stdin line back, `\n`-terminated.
+/// The tests used a `sh` one-liner, which does not exist on Windows, so they
+/// could not start there at all (found 2026-11-27). PowerShell ships with every
+/// Windows; it writes `\n` itself (WriteLine would send `\r\n`) and flushes per
+/// line so request/response ordering holds.
+fn echo_server_command() -> tokio::process::Command {
+    if cfg!(windows) {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.Write($l + [char]10); [Console]::Out.Flush() }",
+        ]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c").arg("while IFS= read -r l; do printf '%s\\n' \"$l\"; done");
+        c
+    }
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -243,12 +270,10 @@ async fn integration_echo_server_forwards_and_blocks() {
     init_env();
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::process::Command;
 
-    // Fake echo MCP server: read each NDJSON line, echo it back verbatim with a
-    // trailing newline. Records every line it RECEIVES — used to prove a denied
+    // Fake echo MCP server (see `echo_server_command`): read each NDJSON line,
+    // echo it back verbatim with a trailing newline — used to prove a denied
     // tools/call never reaches the child.
-    let echo_cmd = "while IFS= read -r l; do printf '%s\\n' \"$l\"; done";
 
     // Spawn run_proxy as a child process (the unified binary's mcp-proxy arm
     // shells out to /bin/sh -c). To drive it with piped stdio we run the proxy
@@ -261,9 +286,7 @@ async fn integration_echo_server_forwards_and_blocks() {
 
     // Build the child (echo server) directly and run the c2s/s2c pumps over
     // in-memory duplex pipes via the test-only `pump_streams` entrypoint.
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(echo_cmd)
+    let mut child = echo_server_command()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -355,12 +378,8 @@ async fn s2c_response_with_injection_marker_is_forwarded_byte_identically() {
     // harness as `integration_echo_server_forwards_and_blocks` above.
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::process::Command;
 
-    let echo_cmd = "while IFS= read -r l; do printf '%s\\n' \"$l\"; done";
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(echo_cmd)
+    let mut child = echo_server_command()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -418,12 +437,8 @@ async fn s2c_response_with_aws_key_is_masked_when_redaction_enabled() {
     // injection-scan byte-transparency test above.
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::process::Command;
 
-    let echo_cmd = "while IFS= read -r l; do printf '%s\\n' \"$l\"; done";
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(echo_cmd)
+    let mut child = echo_server_command()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

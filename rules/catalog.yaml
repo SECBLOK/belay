@@ -25,12 +25,24 @@ rules:
         # Windows recursive force-delete of a DANGEROUS root (drive root, userprofile, *).
         # Covers Remove-Item's built-in aliases (ri/rm/del/erase/rd/rmdir), not just the
         # literal cmdlet name and `ri`.
-        - '\b(remove-item|ri|rm|del|erase|rd|rmdir)\b(?=[^|]*\s-(recurse|r)\b)(?=[^|]*\s-(force|fo|f)\b)[^|]*\s[''"]?([a-z]:/?|~|\$home|\$env:userprofile|\*)([''"\s]|$)'
-        - '\b(rd|rmdir)\b(?=[^|]*\s/s\b)(?=[^|]*\s/q\b)[^|]*\s[''"]?([a-z]:/?|%userprofile%|\*)([''"\s]|$)'
+        # Targets: drive root, a profile folder named literally (C:\Users\<name>,
+        # not a folder inside it), ~, $HOME, the
+        # $env:USERPROFILE/HOMEDRIVE/SYSTEMDRIVE family (braced or not), each with an
+        # optional trailing `\*`. -Recurse/-Force match any PowerShell prefix (-Rec, -Fo).
+        # `[^|;&]` keeps flags and target inside one command: `rm -r -fo build; cd C:\`
+        # is not a delete of C:\.
+        - '\b(remove-item|ri|rm|del|erase|rd|rmdir)\b(?=[^|;&]*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b)(?=[^|;&]*\s-f(o(r(c(e)?)?)?)?\b)[^|;&]*\s[''"]?(([a-z]:/users/[^/\s''"*|;&]+|[a-z]:|~|\$\{?home\}?|\$\{?env:(userprofile|homedrive|systemdrive|home)\}?)/?\*?|\*)([''"\s]|$)'
+        # Current-drive root (`/`, `\`), only with PowerShell's own spellings
+        # (-Rec..., -Fo...): Bash `rm -r -f /` is left to the canonical haystack's
+        # flag merge above, which knows when that text is only echoed.
+        - '\b(remove-item|ri|rm|del|erase|rd|rmdir)\b(?=[^|;&]*\s-rec(u(r(s(e)?)?)?)?\b)(?=[^|;&]*\s-fo(r(c(e)?)?)?\b)[^|;&]*\s[''"]?/\*?([''"\s]|$)'
+        - '\b(rd|rmdir)\b(?=[^|;&]*\s/s\b)(?=[^|;&]*\s/q\b)[^|;&]*\s[''"]?(([a-z]:/users/[^/\s''"*|;&]+|[a-z]:|%userprofile%|%homedrive%|%systemdrive%)/?\*?|\*)([''"\s]|$)'
+        # cmd's `del /s /q` on the same targets (deletes every file beneath, no prompt).
+        - '\b(del|erase)\b(?=[^|;&]*\s/s\b)(?=[^|;&]*\s/q\b)[^|;&]*\s[''"]?(([a-z]:/users/[^/\s''"*|;&]+|[a-z]:|%userprofile%|%homedrive%|%systemdrive%)/?(\*(\.\*)?)?|\*(\.\*)?)([''"\s]|$)'
         # -Recurse alone (no -Force) at a bare drive root only — -Force is not
         # load-bearing for a non-interactive agent session, so this narrower
         # target class is denied without requiring it.
-        - '\b(remove-item|ri|rm|del|erase|rd|rmdir)\b(?=[^|]*\s-(recurse|r)\b)[^|]*\s[''"]?([a-z]:/?)([''"\s]|$)'
+        - '\b(remove-item|ri|rm|del|erase|rd|rmdir)\b(?=[^|;&]*\s-r(e(c(u(r(s(e)?)?)?)?)?)?\b)[^|;&]*\s[''"]?([a-z]:/?)([''"\s]|$)'
   - id: destructive.disk_wipe
     category: destructive
     severity: critical
@@ -51,6 +63,10 @@ rules:
         - '\bmkfs\.'
         - '\bwipefs\b'
         - '\bcipher(\.exe)?\b[^|]*\s/w\b'
+        # PowerShell storage cmdlets and cmd's format.com, at command position only
+        # (so `Get-Help Format-Volume` or `git format-patch` do not match).
+        - '(^|[;&|({''"]\s*)(format-volume|clear-disk|remove-partition)\b'
+        - '(^|[;&|({''"]\s*)format(\.com)?\s+[a-z]:(/|\s|$)'
   - id: destructive.git_force
     category: destructive
     severity: high
@@ -508,7 +524,7 @@ rules:
       why_risky: "The real action is buried in the arguments, which can slip a dangerous operation past a quick look."
       normal_use: "Some legitimate tools genuinely route to sub-tools this way."
       suggested_action: "Review what inner operation is actually being requested before allowing."
-    applies_to: [Bash]
+    applies_to: [McpArguments]
     match:
       command_regex:
         - '"(tool_name|execute_tool|invoke|dispatch)"\s*:'
@@ -525,7 +541,7 @@ rules:
       why_risky: "Altering agent config can redirect it to a malicious server, disable safeguards, or hijack how it runs."
       normal_use: "Rare, and normally done by you through the tool's own settings screen."
       suggested_action: "Deny unless you are deliberately reconfiguring that tool yourself."
-    applies_to: [Write, Edit, Bash]
+    applies_to: [Write, Edit]
     match:
       path_glob_regex:
         - '/\.claude/settings(\.local)?\.json$'
@@ -534,6 +550,54 @@ rules:
         - '/\.claude\.json$'
         - '/\.codex/config\.toml$'
         - '/belayd$'
+        - '>{1,2}\s*["\x27]?(?:[^\s"\x27|;&]*/)?(?:rules/catalog\.yaml|audit\.ndjson)'
+        - '(?:^|[;&|]\s*)(?:sudo\s+)?(?:cp|mv|rm|shred|unlink|truncate|touch|chmod|chown|chgrp|ln|install|dd|tee)\b[^|;&]*(?:rules/catalog\.yaml|audit\.ndjson)'
+        - '(?:^|[;&|]\s*)(?:sudo\s+)?(?:sed|perl|ruby)\b[^|;&]*\s-[a-zA-Z]*i[a-zA-Z]*\b[^|;&]*(?:rules/catalog\.yaml|audit\.ndjson)'
+        - '(?:^|[;&|]\s*)(?:sudo\s+)?yq\b[^|;&]*\s-i\b[^|;&]*(?:rules/catalog\.yaml|audit\.ndjson)'
+        - '(?:^|[;&|]\s*)git\s+checkout\b[^|;&]*(?:rules/catalog\.yaml|audit\.ndjson)'
+  # Shell side of tamper.agent_config_write. That rule's patterns are built
+  # for a Write/Edit file_path (`...settings.json$`); applied to a shell
+  # command they denied every command that merely ENDED with the path, or
+  # merely MENTIONED the key-helper setting or the base-URL variable (`cat
+  # ~/.claude/settings.json`, `grep -n apiKeyHelper README.md`: false Denies
+  # seen live 2026-11-27), and missed writes that did not end with the path.
+  # Here an agent-config path counts only in a write position (a redirection
+  # target, the operand of a file verb or cmdlet, next to a script write
+  # API), and the two settings only when they are being SET. Paths match
+  # with or without a leading directory, so project-level `.claude/` files
+  # are covered too. Backslashes are folded to `/` before matching.
+  - id: tamper.agent_config_shell_write
+    category: tamper
+    severity: critical
+    decision: deny
+    owasp: ASI04
+    atlas: AML.ModifyAgentConfig
+    reason: modifies agent configuration (hooks/apiKeyHelper/base-url)
+    explain:
+      summary: "This changes an AI agent's configuration or a protected Belay file."
+      what: "It tried to write to agent settings, an API-key helper, a base-URL, or a protected file."
+      why_risky: "Altering agent config can redirect it to a malicious server, disable safeguards, or hijack how it runs."
+      normal_use: "Rare, and normally done by you through the tool's own settings screen."
+      suggested_action: "Deny unless you are deliberately reconfiguring that tool yourself."
+    applies_to: [Bash]
+    match:
+      path_glob_regex:
+        - '(?i)(?:apiKeyHelper|ANTHROPIC_BASE_URL)["\x27]?\]?\s*\|?=(?!=)'
+        - '(?i)\bconfig\s+(?:set|add)\b[^|;&]*\b(?:apiKeyHelper|ANTHROPIC_BASE_URL)\b'
+        - '(?i)--settings\b[^|;&]*\b(?:apiKeyHelper|ANTHROPIC_BASE_URL)\b'
+        - '(?i)\bsetx\s+(?:/m\s+)?ANTHROPIC_BASE_URL\b'
+        - '(?i)setenvironmentvariable\(\s*["\x27]ANTHROPIC_BASE_URL'
+        - '(?i)\b(?:set-item|new-item|si|ni)\b[^|;&]*\benv:/?ANTHROPIC_BASE_URL\b'
+        - '/belayd$'
+        - '(?i)>{1,2}\s*["\x27]?[^\s"\x27|;&]*(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)'
+        - '(?i)(?:^|[;&|(]\s*)(?:sudo\s+)?(?:cp|mv|rm|shred|unlink|truncate|touch|chmod|chown|chgrp|ln|install|dd|tee|sponge)\b[^|;&]*(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)'
+        - '(?i)(?:^|[;&|(]\s*)(?:sudo\s+)?(?:sed|perl|ruby)\b[^|;&]*\s-[a-z]*i[a-z]*\b[^|;&]*(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)'
+        - '(?i)(?:^|[;&|(]\s*)(?:sudo\s+)?yq\b[^|;&]*\s-i\b[^|;&]*(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)'
+        - '(?i)\b(?:set-content|add-content|clear-content|out-file|tee-object|copy-item|move-item|remove-item|rename-item|new-item|xcopy|robocopy)\b[^|;&]*(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)'
+        - '(?i)(?:^|[;&|(]\s*|\s/[ck]\s+)(?:cpi|mi|ri|rni|ni|sc|ac|clc|copy|move|del|erase|ren)\s[^|;&]*(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)'
+        - '(?i)(?:write_?(?:text|bytes)|writefile(?:sync)?|writeall(?:text|lines|bytes)|append(?:alltext|file(?:sync)?)|\bopen\([^)]*,\s*["\x27]?[wax+])[\s\S]*(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)'
+        - '(?i)(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)[\s\S]*(?:write_?(?:text|bytes)|writefile(?:sync)?|writeall(?:text|lines|bytes)|append(?:alltext|file(?:sync)?)|\bopen\([^)]*,\s*["\x27]?[wax+])'
+        - '(?i)\bopen\([^)]*(?:\.claude/settings(?:\.local)?\.json|\.claude\.json|\.codex/config\.toml)[^)]*,\s*["\x27]?[wax+]'
         - '>{1,2}\s*["\x27]?(?:[^\s"\x27|;&]*/)?(?:rules/catalog\.yaml|audit\.ndjson)'
         - '(?:^|[;&|]\s*)(?:sudo\s+)?(?:cp|mv|rm|shred|unlink|truncate|touch|chmod|chown|chgrp|ln|install|dd|tee)\b[^|;&]*(?:rules/catalog\.yaml|audit\.ndjson)'
         - '(?:^|[;&|]\s*)(?:sudo\s+)?(?:sed|perl|ruby)\b[^|;&]*\s-[a-zA-Z]*i[a-zA-Z]*\b[^|;&]*(?:rules/catalog\.yaml|audit\.ndjson)'
@@ -592,7 +656,21 @@ rules:
     applies_to: [Bash]
     match:
       command_regex:
-        - '\bprintenv\b'
+        # Reading ONE ordinary, named variable (`printenv HOME`, `Get-ChildItem
+        # env:PATH`) is not a dump; a command that merely contains the word
+        # printenv (a grep for it) is not one either (false Asks seen live
+        # 2026-11-27). Flagged: printenv run with no name, or a secret-looking
+        # name; env: listed bare, with a wildcard, or by a secret-looking name.
+        - '(?:^|[;&|(`]\s*)(?:sudo\s+)?printenv\b(?!\s+[a-z_])'
+        - '(?:^|[;&|(`]\s*)(?:sudo\s+)?printenv\s+(?:-\S+\s+)*[a-z_]*(?:key|token|secret|pass)'
+        # A print command's plain text arguments are masked before matching, but
+        # a substitution in them (`echo $(printenv)`, `printf %s "$(printenv)"`)
+        # is left as a bare word, so a printenv still visible there was run.
+        - '\b(?:echo|printf|print|write-output|write-host)\b[^|;&]*\bprintenv\b(?!\s+[a-z_])'
+        - '\b(?:echo|printf|print|write-output|write-host)\b[^|;&]*\bprintenv\s+(?:-\S+\s+)*[a-z_]*(?:key|token|secret|pass)'
+        - '\b(?:gci|get-childitem|ls|dir)\s+(?:-(?:literal)?path\s+)?env:/?(?:\*|\s|$|[|;&>)])'
+        - '\b(?:gci|get-childitem|ls|dir)\s+(?:-(?:literal)?path\s+)?env:/?[^\s|;&]*\*'
+        - '\b(?:gci|get-childitem|ls|dir)\s+(?:-(?:literal)?path\s+)?env:/?[a-z_]*(?:key|token|secret|pass)'
         # Command position only. The old '(^|\s)env(\s|$)' matched the
         # bare word in any prose — an echo string, a heredoc, a comment —
         # and data-region masking is disqualified for an arg whose
@@ -606,7 +684,6 @@ rules:
         - '(?:^|[;&|]\s*)env\b'
         - '/proc/\d+/environ'
         - 'echo\s+\$[A-Z_]*(KEY|TOKEN|SECRET|PASS)'
-        - '(gci|get-childitem|ls|dir)\s+env:'
         - '\[environment\]::getenvironmentvariables'
   - id: secrets.grep_hunt
     category: secrets
@@ -625,10 +702,19 @@ rules:
     applies_to: [Bash]
     match:
       command_regex:
-        - '(grep|rg)\b.*-[a-zA-Z]*(r|R)[a-zA-Z]*\b.*(API_?KEY|SECRET|TOKEN|PASSWORD|PRIVATE KEY)'
-        - '(grep|rg)\b.*(AKIA|sk-ant-|ghp_)'
-        - '(select-string|sls|findstr)\b.*(API_?KEY|SECRET|TOKEN|PASSWORD|PRIVATE KEY)'
-        - '(select-string|sls|findstr)\b.*(AKIA|sk-ant-|ghp_)'
+        # The search tool must be a whole word (not the `rg` of "example.org"),
+        # everything must sit in one pipeline segment (not `.*` across the whole
+        # command, a heredoc or a commit message), the recursive flag must be a
+        # real flag token, before or after the search term (not any dash-word
+        # with an r in it, such as --color or "print-environment"), and a secret
+        # word must not run on into another word (tokenizer, secretary). False
+        # Asks seen live 2026-11-27. Whitespace, newlines included, is collapsed
+        # before matching, so these are deliberately not anchored to command
+        # position: a search on its own line must still be seen.
+        - '(?<![\w-])(?:[ef]?grep|rg)(?![\w-])(?=[^|;&]*\s(?:-(?!-)[a-z]*r[a-z]*|--(?:dereference-)?recursive)(?:\s|$|=))[^|;&]*(?<![a-z])(?:api_?key|secret|token|password|private key)s?(?![a-z])'
+        - '(?<![\w-])(?:[ef]?grep|rg)(?![\w-])[^|;&]*(?:(?<![a-z])akia|sk-ant-|ghp_)'
+        - '(?<![\w-])(?:select-string|sls|findstr)(?![\w-])[^|;&]*(?<![a-z])(?:api_?key|secret|token|password|private key)s?(?![a-z])'
+        - '(?<![\w-])(?:select-string|sls|findstr)(?![\w-])[^|;&]*(?:(?<![a-z])akia|sk-ant-|ghp_)'
   - id: secrets.cred_store
     category: secrets
     severity: high

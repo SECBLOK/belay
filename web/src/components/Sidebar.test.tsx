@@ -160,6 +160,25 @@ describe("Sidebar status: unknown vs Protected", () => {
     fire();
     await waitFor(() => expect(screen.getByText("Protected")).toBeTruthy());
   });
+
+  // Each load re-reads the whole audit log; the start-up replay of up to 500
+  // past rows must not turn into 500 loads.
+  it("loads at most twice for a burst of audit events", async () => {
+    let fire: () => void = () => {};
+    streamAudit.mockImplementation((cb: () => void) => { fire = cb; return () => {}; });
+    let finish: () => void = () => {};
+    getPosture.mockImplementationOnce(
+      () => new Promise((res) => { finish = () => res(POSTURE_OK); }),
+    );
+    renderSidebar();
+    await waitFor(() => expect(getPosture).toHaveBeenCalledTimes(1));
+
+    for (let i = 0; i < 500; i++) fire();
+    finish();
+    await waitFor(() => expect(screen.getByText("Protected")).toBeTruthy());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(getPosture).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("Sidebar AGPL source link", () => {

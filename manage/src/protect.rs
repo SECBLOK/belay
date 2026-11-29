@@ -179,10 +179,21 @@ fn self_test_hook(pre_cmd: &str) -> Result<(), String> {
         }
     }
 
-    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
-    let mut child = Command::new(shell)
-        .arg(flag)
-        .arg(pre_cmd)
+    let shell = if cfg!(windows) { "cmd" } else { "sh" };
+    let mut command = Command::new(shell);
+    #[cfg(windows)]
+    {
+        // Hand cmd the hook command line exactly as written. `Command::arg`
+        // escapes every `"` as `\"`, which cmd does not understand, so a hook
+        // whose program path is quoted (every real Windows install) never
+        // started and the self-test failed every working hook. `/S /C "..."`
+        // makes cmd strip exactly the one pair of outer quotes added here.
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(format!("/S /C \"{pre_cmd}\""));
+    }
+    #[cfg(not(windows))]
+    command.arg("-c").arg(pre_cmd);
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -569,10 +580,17 @@ mod tests {
 
     #[test]
     fn resolve_hook_exe_requires_absolute_path() {
+        // What counts as absolute is per platform: `/usr/bin/belay` has no
+        // drive on Windows, so it is relative there and the test failed.
+        let (abs, abs2) = if cfg!(windows) {
+            (r"C:\Program Files\Belay\belay.exe", r"D:\ad\belay.exe")
+        } else {
+            ("/usr/bin/belay", "/opt/ad/belay")
+        };
         // Absolute current exe → used.
         assert_eq!(
-            resolve_hook_exe(None, Some(PathBuf::from("/usr/bin/belay"))),
-            Some("/usr/bin/belay".to_string())
+            resolve_hook_exe(None, Some(PathBuf::from(abs))),
+            Some(abs.to_string())
         );
         // Relative current exe, no override → None (the guard refuses).
         assert_eq!(
@@ -588,18 +606,18 @@ mod tests {
         // Absolute override wins even when current exe is relative.
         assert_eq!(
             resolve_hook_exe(
-                Some("/opt/ad/belay".to_string()),
+                Some(abs2.to_string()),
                 Some(PathBuf::from("belay"))
             ),
-            Some("/opt/ad/belay".to_string())
+            Some(abs2.to_string())
         );
         // Relative override is ignored; falls through to the absolute current exe.
         assert_eq!(
             resolve_hook_exe(
                 Some("belay".to_string()),
-                Some(PathBuf::from("/usr/bin/belay"))
+                Some(PathBuf::from(abs))
             ),
-            Some("/usr/bin/belay".to_string())
+            Some(abs.to_string())
         );
         // Relative override AND relative current exe → None.
         assert_eq!(
@@ -693,6 +711,19 @@ mod tests {
                 .to_string()
         };
         assert!(self_test_hook(&ok).is_ok(), "a well-behaved hook must pass");
+    }
+
+    /// A real Windows hook command starts with a QUOTED program path
+    /// (`"C:\...\belay.exe" hook pretooluse`). Handed to `cmd /C` through
+    /// `Command::arg`, Rust escaped every quote as `\"`, which cmd does not
+    /// understand: the hook never started and every working install failed
+    /// its self-test (found 2026-11-27). Stands in a quoted, absolute program
+    /// that answers in the hook's wire format.
+    #[cfg(windows)]
+    #[test]
+    fn the_self_test_passes_for_a_quoted_windows_hook_path() {
+        let quoted = r#""C:\Windows\System32\cmd.exe" /C echo {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#;
+        assert_eq!(self_test_hook(quoted), Ok(()));
     }
 
     /// A hook that starts, but answers with something that is not a decision,

@@ -968,6 +968,22 @@ fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> tokio::process::Comm
     cmd
 }
 
+/// How long `ensure_daemon` waits for an installed service to answer, in
+/// half-second tries.
+#[cfg(all(feature = "tauri", feature = "tokio"))]
+const SERVICE_WAIT_TRIES: u32 = 40;
+
+/// Whether the app may start its own daemon when none answers. Not on Windows
+/// with the Belay service installed: the service and a daemon started here
+/// serve the same named pipe, which admits a single owner, so a daemon the app
+/// starts while the service is down holds the pipe and every later start of
+/// the service fails ("Access is denied") until that daemon exits. That is what
+/// left the service stopped after an upgrade. Pure, for tests.
+#[cfg_attr(not(feature = "tauri"), allow(dead_code))]
+fn may_start_user_daemon(service_installed: bool) -> bool {
+    !(cfg!(windows) && service_installed)
+}
+
 /// On launch, make sure the daemon is reachable; if its UDS socket can't be
 /// connected, spawn `belay daemon` so the host features work out of the box
 /// (status, firewall proposals, scans, approval queue) instead of failing with
@@ -985,6 +1001,21 @@ pub async fn ensure_daemon() {
     if crate::uds::request(&probe).await.is_ok() {
         return;
     }
+    if !may_start_user_daemon(boot_start_enabled().await) {
+        // The service is installed but not answering yet: starting at logon,
+        // restarting, or just started by an upgrade. Give it time to bind.
+        for _ in 0..SERVICE_WAIT_TRIES {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if crate::uds::request(&probe).await.is_ok() {
+                return;
+            }
+        }
+        eprintln!(
+            "belay: the Belay service is installed but not answering; not starting a \
+             second daemon, which would keep the service from starting. Start it with: sc start Belay"
+        );
+        return;
+    }
     let bin = belay_bin();
     // Detached: the child keeps running after this handle drops (tokio does not
     // kill on drop by default), and the daemon binds the socket on startup.
@@ -997,6 +1028,126 @@ pub async fn ensure_daemon() {
         Ok(_child) => eprintln!("belay: auto-started daemon ({bin:?})"),
         Err(e) => eprintln!("belay: could not auto-start daemon ({bin:?}): {e}"),
     }
+}
+
+/// On launch, run `belay router autostart resume`: when the router's logon
+/// entry is on and no router is running, it starts the router as logon
+/// would. An upgrade stops every Belay program and the installer opens this
+/// app at the end, so this is what brings the router back without a sign-out.
+/// Best-effort and silent: `belay` decides, and reports nothing to the UI.
+#[cfg(all(feature = "tauri", feature = "tokio"))]
+pub async fn resume_router() {
+    // No pipes: resume starts the router, which would hold a pipe open (see
+    // run_belay_without_pipes).
+    if let Err(e) = run_belay_without_pipes(&["router", "autostart", "resume"]).await {
+        eprintln!("belay: router resume failed: {e}");
+    }
+}
+
+// ──────────────────────────────────────────────────────────────
+// "Route Claude Code through Belay" switch: `belay router install |
+// uninstall --agent claude-code`, run as the signed-in user (it edits
+// ~/.claude/settings.json and the per-user logon entry), never elevated.
+// ──────────────────────────────────────────────────────────────
+
+/// The switch's state from `belay router status --json` (`None`: that command
+/// failed, e.g. belay-router is not installed). The switch is shown only
+/// where `install` also keeps the router running (autostart); elsewhere
+/// pointing Claude Code at a router nobody starts would cut it off.
+#[cfg_attr(not(feature = "tauri"), allow(dead_code))]
+fn router_setup_view(status: Option<Value>) -> Value {
+    let Some(s) = status else {
+        return serde_json::json!({ "supported": false });
+    };
+    let claude = &s["claude_code"];
+    serde_json::json!({
+        "supported": s["autostart_supported"] == true,
+        "routed": claude["routed"] == true,
+        "other_base_url": claude["other_base_url"],
+        "error": claude["error"],
+        "codex_routed": s["codex"]["routed"] == true,
+        "autostart": s["autostart"] == true,
+        "running": s["running"] == true,
+        "port": s["port"],
+    })
+}
+
+#[cfg(all(feature = "tauri", feature = "tokio"))]
+async fn router_status() -> Option<Value> {
+    let out = hidden_command(belay_bin()).args(["router", "status", "--json"]).output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Run `belay <args>` and wait for it, with no pipes: stdout is discarded and
+/// stderr goes to a temporary file. `router install` (and `resume`) can start
+/// the router as a long-lived background process, and on Windows that process
+/// inherits `belay`'s inheritable handles; with a stdout/stderr pipe, reading
+/// the output would wait until the router exits. A file has no such wait.
+/// `Err` carries the last line `belay` wrote to stderr.
+#[cfg(all(feature = "tauri", feature = "tokio"))]
+async fn run_belay_without_pipes(args: &[&str]) -> Result<(), String> {
+    let what = args.iter().take(3).copied().collect::<Vec<_>>().join(" ");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let err_path = std::env::temp_dir().join(format!("belay-desktop-{}-{nanos}.err", std::process::id()));
+    let err_file = std::fs::File::create(&err_path).map_err(|e| format!("Failed to create {}: {e}", err_path.display()))?;
+    let status = hidden_command(belay_bin())
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(err_file))
+        .status()
+        .await;
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&err_path);
+    let status = status.map_err(|e| format!("Failed to launch belay: {e}"))?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(last_error_line(&stderr).unwrap_or_else(|| format!("belay {what} failed ({status})")))
+}
+
+/// The last non-empty line of `belay`'s stderr, without the `belay router: ` prefix.
+#[cfg_attr(not(feature = "tauri"), allow(dead_code))]
+fn last_error_line(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.trim_start_matches("belay router: ").to_string())
+}
+
+/// State for the routing switch: `{ supported, routed, other_base_url, error,
+/// codex_routed, autostart, running, port }`.
+#[cfg(all(feature = "tauri", feature = "tokio"))]
+#[tauri::command]
+pub async fn get_router_setup() -> Value {
+    router_setup_view(router_status().await)
+}
+
+/// On: `belay router install --agent claude-code` (sets ANTHROPIC_BASE_URL
+/// in ~/.claude/settings.json, turns autostart on, starts the router). It
+/// refuses to replace an address it did not set, and that error is returned.
+/// Off: `belay router uninstall --agent claude-code`, and autostart off unless
+/// Codex still uses the router. A running router is left to exit at sign-out.
+#[cfg(all(feature = "tauri", feature = "tokio"))]
+#[tauri::command]
+pub async fn set_router_setup(enabled: bool) -> Result<Value, String> {
+    if enabled {
+        run_belay_without_pipes(&["router", "install", "--agent", "claude-code"]).await?;
+    } else {
+        run_belay_without_pipes(&["router", "uninstall", "--agent", "claude-code"]).await?;
+        if router_setup_view(router_status().await)["codex_routed"] != true {
+            run_belay_without_pipes(&["router", "autostart", "disable"]).await?;
+        }
+    }
+    Ok(router_setup_view(router_status().await))
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -1341,6 +1492,57 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn an_installed_service_keeps_the_app_from_starting_its_own_daemon_on_windows() {
+        assert!(may_start_user_daemon(false));
+        assert_eq!(may_start_user_daemon(true), !cfg!(windows));
+    }
+
+    #[test]
+    fn the_routing_switch_shows_only_where_the_router_can_be_kept_running() {
+        // A belay without the router (no `router status`) hides the switch.
+        assert_eq!(router_setup_view(None)["supported"], false);
+        // No autostart on this platform: `install` would not start the router,
+        // so the switch would cut Claude Code off. Hidden.
+        let status = json!({
+            "claude_code": {"routed": false, "other_base_url": null},
+            "codex": {"routed": false},
+            "autostart": false, "autostart_supported": false, "port": 8788, "running": false
+        });
+        assert_eq!(router_setup_view(Some(status))["supported"], false);
+
+        let status = json!({
+            "claude_code": {"routed": true, "other_base_url": null},
+            "codex": {"routed": false},
+            "autostart": true, "autostart_supported": true, "port": 8788, "running": false
+        });
+        let v = router_setup_view(Some(status));
+        assert_eq!(v["supported"], true);
+        assert_eq!(v["routed"], true);
+        assert_eq!(v["running"], false, "on but not running: the UI warns");
+        assert_eq!(v["other_base_url"], serde_json::Value::Null);
+
+        let status = json!({
+            "claude_code": {"routed": false, "other_base_url": "https://gw.example", "error": null},
+            "codex": {"routed": true},
+            "autostart": true, "autostart_supported": true, "port": 8788, "running": true
+        });
+        let v = router_setup_view(Some(status));
+        assert_eq!(v["routed"], false);
+        assert_eq!(v["other_base_url"], "https://gw.example");
+        assert_eq!(v["codex_routed"], true);
+    }
+
+    #[test]
+    fn the_switch_shows_belays_own_error_line() {
+        let stderr = "\nbelay router: ANTHROPIC_BASE_URL is already set to https://gw.example (another gateway?).\n\n";
+        assert_eq!(
+            last_error_line(stderr).as_deref(),
+            Some("ANTHROPIC_BASE_URL is already set to https://gw.example (another gateway?).")
+        );
+        assert_eq!(last_error_line("  \n"), None);
+    }
 
     #[test]
     fn belay_bin_name_has_exe_on_windows() {

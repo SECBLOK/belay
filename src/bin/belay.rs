@@ -449,6 +449,23 @@ enum Cmd {
         #[arg(long, default_value = "text")]
         format: String,
     },
+    /// Belay Router: local inspecting proxy between Claude Code / Codex and
+    /// their model APIs (allow / redact / block every outbound request).
+    /// Runs the `belay-router` program installed with Belay.
+    #[command(disable_help_flag = true)]
+    Router {
+        /// Passed to `belay-router router` unchanged.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// The belay-1 model: fetch a verified bundle into Belay's model folder.
+    /// Runs the `belay-router` program installed with Belay.
+    #[command(disable_help_flag = true)]
+    Model {
+        /// Passed to `belay-router model` unchanged.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
 }
 
 /// The `on|off` state for `belay skill-watch` (mirrors `EvidenceAction`'s
@@ -650,76 +667,50 @@ pub fn firewall_confirm_cli(pending: Option<()>) -> Result<(), NoFirewallPending
 
 // ─── Task C8 — quarantine helpers ─────────────────────────────────────────────
 
-/// Return the path of the quarantine directory (creates it if absent).
-fn quarantine_dir() -> std::path::PathBuf {
-    let dir = belayd::paths::data_dir().join("quarantine");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+/// `belay quarantine` sub-actions, on the daemon's own quarantine store
+/// (`belayd::host_config`), so the CLI, the desktop app and the watcher agree.
+/// Until 2026-11-27 `restore` was a placeholder that moved nothing, `delete`
+/// only removed FILES (a quarantined skill is a directory) and left its index
+/// entry behind, and `list` printed raw folder names including the index file.
+/// `restore` also marks the restored skill trusted and records its approved
+/// baseline, so the skill watcher does not quarantine it again.
+fn quarantine_cli(action: &str, id: Option<&str>, out: &mut dyn std::io::Write) -> Result<(), String> {
+    let need_id = || id.ok_or_else(|| format!("belay quarantine {action}: <id> required"));
+    let say = |out: &mut dyn std::io::Write, s: String| writeln!(out, "{s}").map_err(|e| e.to_string());
+    match action {
+        "list" => {
+            let entries = belayd::host_config::list_quarantine();
+            if entries.is_empty() {
+                return say(out, "no quarantined items".to_string());
+            }
+            for e in entries {
+                let id = e["id"].as_str().unwrap_or("?");
+                let from = e["original_path"].as_str().filter(|s| !s.is_empty()).unwrap_or("(origin unknown)");
+                let at = e["quarantined_at"].as_str().unwrap_or("");
+                say(out, format!("{id}  {at}  from {from}"))?;
+            }
+            Ok(())
+        }
+        "restore" => {
+            let id = need_id()?;
+            belayd::host_config::restore_quarantine(id).map_err(|e| format!("belay quarantine restore {id}: {e}"))?;
+            say(out, format!("restored {id}"))
+        }
+        "delete" => {
+            let id = need_id()?;
+            belayd::host_config::delete_quarantine(id).map_err(|e| format!("belay quarantine delete {id}: {e}"))?;
+            say(out, format!("deleted quarantine entry {id}"))
+        }
+        _ => Err(format!("belay quarantine: unknown action {action:?} (expected list|restore|delete)")),
+    }
 }
 
 /// Run `belay quarantine` sub-actions.
 fn run_quarantine(action: &str, id: Option<&str>) -> ExitCode {
-    let qdir = quarantine_dir();
-    match action {
-        "list" => {
-            let entries = match std::fs::read_dir(&qdir) {
-                Ok(rd) => rd,
-                Err(e) => {
-                    eprintln!("belay quarantine list: cannot read {:?}: {e}", qdir);
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mut found = false;
-            for entry in entries.flatten() {
-                println!("{}", entry.file_name().to_string_lossy());
-                found = true;
-            }
-            if !found {
-                println!("no quarantined files");
-            }
-            ExitCode::SUCCESS
-        }
-        "restore" => {
-            let id = match id {
-                Some(s) => s,
-                None => {
-                    eprintln!("belay quarantine restore: <id> required");
-                    return ExitCode::FAILURE;
-                }
-            };
-            // Deferred: no quarantine store implemented yet.
-            // When the store lands, restore the file with its original path.
-            eprintln!(
-                "belay quarantine restore: deferred — quarantine store not yet implemented \
-                 (id={id:?})"
-            );
-            ExitCode::FAILURE
-        }
-        "delete" => {
-            let id = match id {
-                Some(s) => s,
-                None => {
-                    eprintln!("belay quarantine delete: <id> required");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let path = qdir.join(id);
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    println!("deleted quarantine entry {id}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("belay quarantine delete {id}: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        _ => {
-            eprintln!(
-                "belay quarantine: unknown action {:?} (expected list|restore|delete)",
-                action
-            );
+    match quarantine_cli(action, id, &mut std::io::stdout()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
@@ -1767,6 +1758,8 @@ async fn main() -> ExitCode {
             }
         }
         Cmd::SweepNow { format } => run_sweep_now(&format),
+        Cmd::Router { args } => router_forward::forward("router", args),
+        Cmd::Model { args } => router_forward::forward("model", args),
     }
 }
 
@@ -3623,6 +3616,96 @@ fn run_install_service_windows(
 #[cfg(windows)]
 mod win_service;
 
+mod router_forward;
+
+#[cfg(test)]
+mod quarantine_cli_tests {
+    use super::quarantine_cli;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Point the data and home dirs at `dir` (HOME on Unix; on Windows also
+    /// USERPROFILE and ProgramData, where the data dir lives).
+    fn sandbox(dir: &std::path::Path) {
+        std::env::set_var("HOME", dir);
+        #[cfg(windows)]
+        {
+            std::env::set_var("USERPROFILE", dir);
+            std::env::set_var("ProgramData", dir);
+        }
+    }
+
+    /// Seed one quarantined skill dir with its index entry, as the watcher does.
+    fn seed(original: &std::path::Path, id: &str) -> std::path::PathBuf {
+        let qdir = belayd::host_config::quarantine_dir();
+        assert!(qdir.starts_with(std::env::temp_dir()), "not sandboxed: {}", qdir.display());
+        let item = qdir.join(id);
+        std::fs::create_dir_all(&item).unwrap();
+        std::fs::write(item.join("SKILL.md"), "---\nname: demo\ndescription: d\n---\n# Demo").unwrap();
+        let index = serde_json::json!({ id: {
+            "original_path": original.to_string_lossy(),
+            "quarantined_at": "2026-11-27T00:00:00Z",
+            "kind": "dir",
+        }});
+        std::fs::write(qdir.join("index.json"), index.to_string()).unwrap();
+        item
+    }
+
+    /// `belay quarantine restore` was a placeholder that printed "not yet
+    /// implemented" and moved nothing, though the daemon's restore works
+    /// (found 2026-11-27). It must move the item back and drop its index entry.
+    #[test]
+    fn restore_moves_the_item_back_and_clears_the_index() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        sandbox(tmp.path());
+        let original = tmp.path().join(".claude").join("skills").join("demo");
+        let item = seed(&original, "demo-1");
+
+        let mut out = Vec::new();
+        quarantine_cli("restore", Some("demo-1"), &mut out).expect("restore");
+        assert!(original.join("SKILL.md").exists(), "restored to its original path");
+        assert!(!item.exists(), "gone from quarantine");
+        assert!(belayd::host_config::list_quarantine().is_empty(), "index cleared");
+        assert!(String::from_utf8(out).unwrap().contains("restored demo-1"));
+
+        // An unknown id fails, without touching anything.
+        assert!(quarantine_cli("restore", Some("nope"), &mut Vec::new()).is_err());
+    }
+
+    /// `belay quarantine delete` only removed FILES, but a quarantined skill is
+    /// a directory, and it left the index entry behind.
+    #[test]
+    fn delete_removes_a_quarantined_dir_and_its_index_entry() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        sandbox(tmp.path());
+        let item = seed(&tmp.path().join("x"), "demo-2");
+
+        quarantine_cli("delete", Some("demo-2"), &mut Vec::new()).expect("delete");
+        assert!(!item.exists());
+        assert!(belayd::host_config::list_quarantine().is_empty());
+        // Path traversal is refused.
+        assert!(quarantine_cli("delete", Some("../x"), &mut Vec::new()).is_err());
+    }
+
+    /// `list` shows each entry with where it came from, and not the index file.
+    #[test]
+    fn list_shows_ids_with_their_origin_and_hides_the_index_file() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        sandbox(tmp.path());
+        let original = tmp.path().join("skills").join("demo");
+        seed(&original, "demo-3");
+
+        let mut out = Vec::new();
+        quarantine_cli("list", None, &mut out).expect("list");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("demo-3") && text.contains(&*original.to_string_lossy()), "{text}");
+        assert!(!text.contains("index.json"), "{text}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -3934,6 +4017,22 @@ mod tests {
     /// `belay scan --exclude` is repeatable and collects every occurrence, in
     /// order, into `Cmd::Scan::exclude`; a bare `scan` with no `--exclude`
     /// defaults to an empty vec (nothing excluded).
+    #[test]
+    fn router_and_model_pass_their_arguments_through_unchanged() {
+        let cli = Cli::try_parse_from(["belay", "router", "install", "--agent", "claude-code", "--help"]).unwrap();
+        match cli.cmd {
+            Cmd::Router { args } => assert_eq!(args, ["install", "--agent", "claude-code", "--help"]),
+            _ => panic!("expected the router subcommand"),
+        }
+        let cli = Cli::try_parse_from(["belay", "model", "pull", "--from", "https://example.test/b1"]).unwrap();
+        match cli.cmd {
+            Cmd::Model { args } => assert_eq!(args, ["pull", "--from", "https://example.test/b1"]),
+            _ => panic!("expected the model subcommand"),
+        }
+        let bare = Cli::try_parse_from(["belay", "router"]).unwrap();
+        assert!(matches!(bare.cmd, Cmd::Router { args } if args.is_empty()));
+    }
+
     #[test]
     fn scan_exclude_flag_is_repeatable() {
         let cli = Cli::try_parse_from([

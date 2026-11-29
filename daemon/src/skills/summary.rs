@@ -113,7 +113,7 @@ mod tests {
         let _home_guard =
             crate::skills::HOME_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tmp = tempfile::tempdir().unwrap();
-        std::env::set_var("HOME", tmp.path());
+        crate::skills::set_test_home(tmp.path());
 
         let dir = plant_skill(
             tmp.path(),

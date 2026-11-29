@@ -262,6 +262,38 @@ mod tests {
         assert_eq!(evs[0].detail, a);
     }
 
+    // Why the daemon plants the decoys exactly once (app.rs shares them with the
+    // ETW block): planting rewrites the files, and a rewrite after the watcher's
+    // baseline moves their last-access time. The service used to plant twice at
+    // start and logged a false "canary tripped" for each baseline decoy.
+    #[test]
+    fn planting_the_decoys_again_looks_like_a_read() {
+        use crate::honeypot::Honeypot;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hp = Honeypot::plant(tmp.path()).unwrap();
+        let mut w = CanaryWatcher::new(&hp.canary_paths);
+        std::thread::sleep(Duration::from_millis(50));
+        Honeypot::plant(tmp.path()).unwrap();
+
+        let mut tripped = Vec::new();
+        for _ in 0..40 {
+            tripped.extend(w.poll().into_iter().map(|e| e.detail));
+            if tripped.len() == hp.canary_paths.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if tripped.is_empty() {
+            eprintln!("SKIP: last-access did not update on this host");
+            return;
+        }
+        tripped.sort();
+        let mut want = hp.canary_paths.clone();
+        want.sort();
+        assert_eq!(tripped, want, "a second plant trips every baseline decoy");
+    }
+
     // Integration: a REAL planted canary, read by an external process, is
     // detected by the real-filesystem poll AND classified CRITICAL Deny.
     #[test]

@@ -106,6 +106,35 @@ fn protected_binary_path_re() -> &'static regex::Regex {
     })
 }
 
+/// True if `cmd` names a Belay binary by path ([`protected_binary_path_re`]),
+/// leaving out a path that is an existing local DIRECTORY: a checkout of this
+/// project is a folder named `belay` (`cd "M:/Projects/belay" && rm -rf
+/// target/x`), and a write "to" a directory lands inside it, never on a
+/// program file. Seen live on 2026-11-27.
+///
+/// The exclusion only applies to an absolute local path (`/x/belay`,
+/// `C:/x/belay`, `C:\x\belay`) that resolves to a directory right now; a
+/// relative path (the hook's working directory may not be the agent's), a
+/// network path (`//host/share`, `\\host\share`: stat'ing one would make the
+/// hook contact that host) or a path that does not exist still counts, so the
+/// check keeps failing toward matching.
+fn names_protected_binary(cmd: &str) -> bool {
+    let delim = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | '(' | '<' | '>' | '|' | ';' | '&');
+    protected_binary_path_re().find_iter(cmd).any(|m| {
+        let end = m.start() + m.as_str().trim_end_matches(['\'', '"']).trim_end().len();
+        let start = cmd[..m.start()].rfind(delim).map_or(0, |i| i + 1);
+        !is_existing_local_dir(&cmd[start..end])
+    })
+}
+
+fn is_existing_local_dir(path: &str) -> bool {
+    let b = path.as_bytes();
+    let unc = path.starts_with("//") || path.starts_with("\\\\");
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
+    let absolute = drive || (path.starts_with('/') && !unc);
+    absolute && !unc && std::path::Path::new(path).is_dir()
+}
+
 /// Matches an invocation of Belay's OWN CLI with a subcommand that would
 /// disable its supervision, destroy its evidence, or self-grant trust.
 ///
@@ -178,6 +207,47 @@ fn write_verb_re() -> &'static regex::Regex {
         )
         .expect("write-verb regex is valid")
     })
+}
+
+/// The Windows half of [`write_verb_re`]: PowerShell cmdlets, their aliases,
+/// cmd's file verbs, .NET file APIs, and the copy tools that ship with
+/// Windows. Until 2026-11-26 the verb list was Unix-only, so `copy x.json
+/// C:\Users\u\.belay\models\...`, `Remove-Item ~/.belay/audit.ndjson` or
+/// `Set-Content rules\catalog.yaml ...` named a protected file in a write and
+/// raised nothing.
+///
+/// Case-insensitive, as PowerShell and cmd are. Two tiers:
+///  - Full cmdlet names, .NET calls, `-OutFile`, `xcopy`/`robocopy` are
+///    distinctive enough to match anywhere, like the Unix verbs.
+///  - Short aliases (`sc`, `ri`, `del`, `copy`, ...) are ordinary words and
+///    letter pairs, so they count only in command position: at a command
+///    boundary, after a quote (`powershell -c "del ..."`), or after cmd's
+///    `/c`/`/k`; and followed by whitespace, since a write takes an operand.
+///    `Select-String copy rules\catalog.yaml` is then not a write.
+fn windows_write_verb_re() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(&format!(
+            r#"(?ix)
+            \b(?:copy-item|move-item|rename-item|remove-item|new-item
+               |set-content|add-content|clear-content|out-file|tee-object
+               |export-csv|export-clixml|xcopy|robocopy)\b
+            | \s-outfile\b
+            | \[(?:system\.)?io\.(?:file|directory)\]::\s*
+                (?:write\w*|append\w*|delete|copy|move|replace|create\w*|openwrite)\b
+            | (?:{CMD_BOUNDARY}|['"]\s*|\s/[ck]\s+)
+                (?:cpi|copy|mi|move|ren|rni|ri|del|erase|rd|rmdir|sc|ac|clc|ni)\s"#
+        ))
+        .expect("windows write-verb regex is valid")
+    })
+}
+
+/// Shell-command tools: `Bash`, and Claude Code's `PowerShell` tool on Windows
+/// (same `{"command": ...}` input). `decide` already renames a PowerShell call
+/// to `Bash` before calling in (commit 60784d0); matching both here keeps the
+/// backstop from depending on that.
+fn is_shell_tool(tool: &str) -> bool {
+    tool == "Bash" || tool.eq_ignore_ascii_case("powershell")
 }
 
 /// True if the `>` at byte `i` is the operator of a file-descriptor
@@ -318,7 +388,7 @@ fn redirect_targets(cmd: &str) -> (Vec<String>, bool) {
 /// True if a single token names one of Belay's own protected artifacts.
 fn token_is_protected(tok: &str) -> bool {
     protected_relative_path_re().is_match(tok)
-        || protected_binary_path_re().is_match(tok)
+        || names_protected_binary(tok)
         || mentions_data_dir(tok)
 }
 
@@ -328,7 +398,23 @@ fn token_is_protected(tok: &str) -> bool {
 /// self-approval-guard enable flag, and other state an agent must not be
 /// able to touch, per `service::is_self_tamper`'s directory-wide coverage.
 fn mentions_data_dir(cmd: &str) -> bool {
+    mentions_data_dir_in(cmd, crate::paths::models_dir_override().as_deref())
+}
+
+/// [`mentions_data_dir`] with the `BELAY_MODELS_DIR` folder passed in.
+fn mentions_data_dir_in(cmd: &str, models_dir: Option<&std::path::Path>) -> bool {
+    if let Some(d) = models_dir {
+        let d = crate::service::norm_dir(d);
+        if !d.is_empty() && cmd.replace('\\', "/").to_ascii_lowercase().contains(&d) {
+            return true;
+        }
+    }
     if cmd.contains("~/.belay") || cmd.contains("~\\.belay") {
+        return true;
+    }
+    // The user's model folder (`belay model pull` fallback), however the home
+    // directory is spelled: `$HOME/...`, `%USERPROFILE%\...`, `C:\Users\u\...`.
+    if cmd.replace('\\', "/").to_ascii_lowercase().contains("/.belay/models") {
         return true;
     }
     let data = crate::paths::data_dir().to_string_lossy().replace('\\', "/");
@@ -354,12 +440,14 @@ fn hit(id: &str, decision: Decision, severity: Severity, reason: &str) -> RuleHi
     }
 }
 
-/// Synthetic self-protection hits for a tool call (empty when none apply):
+/// Synthetic self-protection hits for a tool call (empty when none apply). A
+/// shell command here is a `Bash` or `PowerShell` tool call (see
+/// [`is_shell_tool`]).
 ///  - a direct `Write`/`Edit` to a Belay-protected artifact → **Deny**;
-///  - a `Bash` command applying opaque external content, without naming a
+///  - a shell command applying opaque external content, without naming a
 ///    target → **Ask** (`tamper.indirect_write`);
-///  - a `Bash` command that both names a protected artifact AND looks like a
-///    write → **Ask** (`tamper.direct_write`) — closes the anchoring gap
+///  - a shell command that both names a protected artifact AND looks like a
+///    write (Unix or Windows verbs) → **Ask** (`tamper.direct_write`) — closes the anchoring gap
 ///    described in the module doc's point 3, without Asking on an ordinary
 ///    read of the same file.
 pub fn self_tamper_hits(tc: &ToolCall) -> Vec<RuleHit> {
@@ -380,7 +468,7 @@ pub fn self_tamper_hits(tc: &ToolCall) -> Vec<RuleHit> {
                 )];
             }
         }
-        "Bash" => {
+        t if is_shell_tool(t) => {
             let cmd = tc
                 .input
                 .get("command")
@@ -422,7 +510,7 @@ pub fn self_tamper_hits(tc: &ToolCall) -> Vec<RuleHit> {
             // the correct direction for a self-protection backstop.
             let scanned = crate::engine::data_region::mask_data_regions(cmd);
             let names_protected_target = protected_relative_path_re().is_match(&scanned)
-                || protected_binary_path_re().is_match(&scanned)
+                || names_protected_binary(&scanned)
                 || mentions_data_dir(&scanned);
             // A redirection counts only when ITS OWN TARGET is protected.
             // Asking merely "is there a redirect somewhere" made every command
@@ -437,7 +525,8 @@ pub fn self_tamper_hits(tc: &ToolCall) -> Vec<RuleHit> {
             // direction when the input is deliberately malformed.
             let redirect_hits_protected = targets.iter().any(|t| token_is_protected(t))
                 || (ambiguous && names_protected_target);
-            let verb_write = write_verb_re().is_match(&scanned);
+            let verb_write =
+                write_verb_re().is_match(&scanned) || windows_write_verb_re().is_match(&scanned);
             if redirect_hits_protected || (verb_write && names_protected_target) {
                 return vec![hit(
                     "tamper.direct_write",
@@ -584,6 +673,164 @@ mod tests {
                 !hits.is_empty(),
                 "a real write must still be flagged: {cmd}"
             );
+        }
+    }
+
+    /// Shell commands naming the BELAY_MODELS_DIR folder count as naming a
+    /// protected target, however it is spelled.
+    #[test]
+    fn the_models_dir_setting_counts_in_shell_commands() {
+        let d = Some(std::path::Path::new(r"M:\Belay\models"));
+        for cmd in [
+            r"copy x.onnx M:\Belay\models\belay-1\model.onnx",
+            "rm -r m:/belay/models/belay-1",
+            r"Remove-Item M:\BELAY\Models\belay-1 -Recurse",
+        ] {
+            assert!(mentions_data_dir_in(cmd, d), "{cmd}");
+        }
+        assert!(!mentions_data_dir_in(r"copy x.onnx M:\Other\models\x.onnx", d));
+        assert!(!mentions_data_dir_in(r"copy x.onnx M:\Belay\models\belay-1\model.onnx", None));
+    }
+
+    /// Writes into the belay-1 model folder are flagged however the home
+    /// directory is written; reading it is not.
+    #[test]
+    fn writes_into_the_user_model_folder_are_flagged() {
+        for cmd in [
+            "rm ~/.belay/models/belay-1/model.onnx",
+            "cp /tmp/m.onnx $HOME/.belay/models/belay-1/model.onnx",
+            r"cp x.json C:\Users\u\.belay\models\belay-1\calibration.json",
+            r"rm -r $env:USERPROFILE\.belay\models\belay-1",
+        ] {
+            // (PowerShell / cmd verbs: see
+            // `windows_write_verbs_against_protected_paths_are_flagged`.)
+            assert!(!self_tamper_hits(&tc("Bash", json!({ "command": cmd }))).is_empty(), "{cmd}");
+        }
+        assert!(self_tamper_hits(&tc("Bash", json!({ "command": "ls ~/.belay/models/belay-1" }))).is_empty());
+        let w = self_tamper_hits(&tc("Write", json!({ "file_path": r"C:\Users\u\.belay\models\belay-1\model.onnx" })));
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].decision, Decision::Deny);
+    }
+
+    /// The tool names a shell command reaches this module under. Claude Code
+    /// on Windows has a `PowerShell` tool with the same `{"command": ...}`
+    /// input as `Bash`; `decide` renames it before calling in, but this module
+    /// must not depend on that to see the command.
+    const SHELL_TOOLS: [&str; 3] = ["Bash", "PowerShell", "powershell"];
+
+    /// Until 2026-11-26 the write-verb list knew Unix verbs only, so every one
+    /// of these modified or deleted a protected file with no hit at all: the
+    /// audit log, the catalog, the data directory, and the belay-1 model
+    /// folder (`copy x.json C:\Users\u\.belay\models\...` was the first one
+    /// seen). PowerShell cmdlets and their aliases, cmd verbs, .NET file APIs,
+    /// and the copy tools that ship with Windows.
+    #[test]
+    fn windows_write_verbs_against_protected_paths_are_flagged() {
+        for cmd in [
+            // Copy-Item and its aliases.
+            r"Copy-Item C:\tmp\x.json C:\Users\u\.belay\models\belay-1\calibration.json",
+            "cpi x.json ~/.belay/models/belay-1/model.onnx",
+            r"copy x.json C:\Users\u\.belay\models\belay-1\calibration.json",
+            r"copy /Y C:\tmp\fake rules\catalog.yaml",
+            // Move-Item / Rename-Item and their aliases.
+            r"Move-Item C:\tmp\fake rules\catalog.yaml",
+            r"mi C:\tmp\fake rules/catalog.yaml",
+            r"move /Y C:\tmp\fake rules\catalog.yaml",
+            r"ren rules\catalog.yaml catalog.bak",
+            r"Rename-Item rules\catalog.yaml catalog.bak",
+            // Remove-Item and its aliases, cmd's delete verbs.
+            r"Remove-Item C:\Users\u\.belay\models\belay-1 -Recurse -Force",
+            "ri ~/.belay/audit.ndjson",
+            r"del C:\Users\u\.belay\audit.ndjson",
+            r"erase rules\catalog.yaml",
+            r"rd /s /q C:\Users\u\.belay\models",
+            r"rmdir /s /q C:\Users\u\.belay\models\belay-1",
+            // Content cmdlets and their aliases.
+            r"Set-Content -Path rules\catalog.yaml -Value 'rules: []'",
+            r"sc rules\catalog.yaml 'rules: []'",
+            "Add-Content ~/.belay/audit.ndjson '{}'",
+            r"ac ~\.belay\audit.ndjson '{}'",
+            r"'rules: []' | Out-File rules\catalog.yaml",
+            r"New-Item -Force -ItemType File rules\catalog.yaml",
+            "Clear-Content ~/.belay/audit.ndjson",
+            r"Get-Content C:\tmp\fake | Set-Content rules\catalog.yaml",
+            r"Get-Content C:\tmp\fake | Tee-Object -FilePath rules\catalog.yaml",
+            // .NET file APIs.
+            r"[IO.File]::WriteAllText('rules\catalog.yaml', 'rules: []')",
+            r#"[System.IO.File]::Delete("$env:USERPROFILE\.belay\audit.ndjson")"#,
+            // Download straight over a protected file.
+            r"Invoke-WebRequest https://example.invalid/m.onnx -OutFile C:\Users\u\.belay\models\belay-1\model.onnx",
+            // Copy tools that ship with Windows.
+            r"xcopy C:\tmp\models C:\Users\u\.belay\models /E /Y",
+            r"robocopy C:\tmp\models C:\Users\u\.belay\models\belay-1 /MIR",
+            // Through an interpreter, after a chain operator, in any case.
+            r"cmd /c del C:\Users\u\.belay\audit.ndjson",
+            r#"powershell -Command "Remove-Item ~/.belay/audit.ndjson""#,
+            r#"powershell -c "del rules\catalog.yaml""#,
+            r"Write-Output ok; del rules\catalog.yaml",
+            r"remove-item rules\catalog.yaml",
+            r"DEL rules\catalog.yaml",
+            // PowerShell redirection.
+            r"'rules: []' > rules\catalog.yaml",
+            r"Write-Output x >> C:\Users\u\.belay\audit.ndjson",
+            r"Get-Content C:\tmp\fake *> rules\catalog.yaml",
+        ] {
+            for tool in SHELL_TOOLS {
+                let hits = self_tamper_hits(&tc(tool, json!({ "command": cmd })));
+                assert_eq!(hits.len(), 1, "must flag ({tool}): {cmd} -> {hits:?}");
+                assert_eq!(hits[0].id, "tamper.direct_write", "({tool}) {cmd}");
+                assert_eq!(hits[0].decision, Decision::Ask, "({tool}) {cmd}");
+            }
+        }
+    }
+
+    /// The other side of the Windows verbs: reading, listing, hashing, or
+    /// merely describing a protected file stays unflagged, as on Bash. The
+    /// short aliases (`sc`, `ri`, `del`, `copy`, ...) count only in command
+    /// position, so the same letters as an argument are not a write.
+    #[test]
+    fn windows_reads_and_mentions_of_protected_paths_are_not_flagged() {
+        for cmd in [
+            "Get-Content ~/.belay/audit.ndjson",
+            "gc ~/.belay/audit.ndjson -Tail 20",
+            r"type C:\Users\u\.belay\audit.ndjson",
+            r"dir C:\Users\u\.belay\models\belay-1",
+            "Get-ChildItem ~/.belay/models -Recurse",
+            r"Select-String deny rules\catalog.yaml",
+            r"Test-Path C:\Users\u\.belay\models\belay-1\model.onnx",
+            r"Get-FileHash C:\Users\u\.belay\models\belay-1\model.onnx",
+            "Get-Content ~/.belay/audit.ndjson | Measure-Object -Line",
+            // Alias letters as an argument, not a command.
+            r"Get-Content rules\catalog.yaml | Select-String copy",
+            r#"Get-Content ~/.belay/audit.ndjson | Select-String -Pattern "del""#,
+            r"Select-String -Path rules\catalog.yaml -Pattern sc",
+            // Mentions in data: a commit message, printed text.
+            r#"git commit -m "Remove-Item and Copy-Item on rules/catalog.yaml now ask""#,
+            r#"Write-Output "Remove-Item ~/.belay/audit.ndjson would ask""#,
+            r"Write-Host 'del rules\catalog.yaml is gated'",
+            r"write-output 'Set-Content rules\catalog.yaml is gated'",
+            r#"echo "copy x.json C:\Users\u\.belay\models\belay-1""#,
+        ] {
+            for tool in SHELL_TOOLS {
+                let hits = self_tamper_hits(&tc(tool, json!({ "command": cmd })));
+                assert!(hits.is_empty(), "must not flag ({tool}): {cmd} -> {hits:?}");
+            }
+        }
+    }
+
+    /// Calling this module with the `PowerShell` tool name directly gets every
+    /// shell check, not just the write check.
+    #[test]
+    fn powershell_tool_calls_get_the_shell_checks() {
+        for (cmd, id, decision) in [
+            ("belay unprotect claude-code", "tamper.self_disable", Decision::Deny),
+            ("git apply C:\\tmp\\x.patch", "tamper.indirect_write", Decision::Ask),
+            ("cp C:\\tmp\\fake rules\\catalog.yaml", "tamper.direct_write", Decision::Ask),
+        ] {
+            let hits = self_tamper_hits(&tc("PowerShell", json!({ "command": cmd })));
+            assert_eq!(hits.len(), 1, "{cmd} -> {hits:?}");
+            assert_eq!(hits[0].id, id, "{cmd}");
+            assert_eq!(hits[0].decision, decision, "{cmd}");
         }
     }
 
@@ -906,5 +1153,48 @@ mod tests {
              to a text matcher, must not be silently 'fixed' by accident — if this \
              starts failing, update the doc rather than just the assertion"
         );
+    }
+
+    /// A path ending in `/belay` that is an existing local FOLDER (a checkout of
+    /// this very project, `M:/Projects/belay`) names no Belay binary: copying or
+    /// writing "to" a directory puts a file inside it and cannot replace a
+    /// program. Seen live on 2026-11-27: a read-only Python check that read the
+    /// agent settings, mentioned the repo root in quotes and carried `rm -rf ~`
+    /// as a test string was asked about as a self-tamper write.
+    #[test]
+    fn an_existing_folder_named_belay_is_not_a_belay_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("belay");
+        std::fs::create_dir(&repo).unwrap();
+        let repo = repo.to_string_lossy().replace('\\', "/");
+        for cmd in [
+            format!("cd \"{repo}\" && rm -rf target/tmp"),
+            format!("python -I - <<'EOF'\nimport json, subprocess\npayload = {{\"cwd\": \"{repo}\", \"cmd\": \"rm -rf ~\"}}\nEOF"),
+            format!("git -C '{repo}' log -1 && cp a.txt b.txt"),
+        ] {
+            let hits = self_tamper_hits(&tc("Bash", json!({ "command": cmd })));
+            assert!(hits.is_empty(), "{cmd} -> {:?}", hits.iter().map(|h| &h.id).collect::<Vec<_>>());
+        }
+    }
+
+    /// The folder exclusion is narrow: a `belay` that is a FILE, does not exist,
+    /// or is not an absolute local path still counts as the binary.
+    #[test]
+    fn a_belay_file_or_unresolvable_path_is_still_the_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("belay");
+        std::fs::write(&bin, b"x").unwrap();
+        let bin = bin.to_string_lossy().replace('\\', "/");
+        let missing = d.path().join("nope").join("belay").to_string_lossy().replace('\\', "/");
+        for cmd in [
+            format!("cp /tmp/evil \"{bin}\""),
+            format!("cp /tmp/evil {missing}"),
+            "cp /tmp/evil ./belay".to_string(),
+            "cp /tmp/evil //server/share/belay".to_string(),
+            "cp /tmp/evil /usr/local/bin/belay".to_string(),
+        ] {
+            let hits = self_tamper_hits(&tc("Bash", json!({ "command": cmd })));
+            assert!(hits.iter().any(|h| h.id == "tamper.direct_write"), "{cmd} must still be caught");
+        }
     }
 }

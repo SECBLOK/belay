@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactElement, type ReactNode } from "react";
 import { getPosture, getPending, streamAudit } from "../lib/api";
+import { coalesce } from "../lib/coalesce";
 import type { PostureSummary } from "../lib/api";
 import { Plural, Trans, useLingui } from "@lingui/react/macro";
 import { msg } from "@lingui/core/macro";
@@ -239,12 +240,14 @@ export default function Sidebar({ tab, onNavigate }: SidebarProps) {
   // Mirrors how Posture.tsx and Fleet.tsx re-load on every new audit row.
   useEffect(() => {
     let live = true;
-    const load = () => getPosture()
+    // Coalesced: each load re-reads the whole audit log, so a burst of events
+    // (the launch replay of past rows) costs at most two.
+    const load = coalesce(() => getPosture()
       .then((p) => { if (live) setPosture(p); })
       .catch(() => {
         // non-fatal: leave posture null so deriveStatus renders "unknown",
         // never "protected"; the next audit event retries the load.
-      });
+      }));
     load();
     const stop = streamAudit(() => load());
     return () => { live = false; stop(); };

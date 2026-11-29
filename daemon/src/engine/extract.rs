@@ -652,6 +652,48 @@ fn extract_heredoc_bodies(s: &str, bodies: &mut Vec<ExtractedBody>) {
     }
 }
 
+/// `s` with the body of every heredoc that is NOT fed to a recognized
+/// interpreter replaced by spaces (newlines kept), so a check that looks for
+/// words in a command does not read notes or file contents written with
+/// `cat >> notes.md <<EOF` as part of the command. Bodies fed to an
+/// interpreter (`bash <<EOF`, `cat <<EOF | sh`) are code and are kept, as are
+/// unterminated heredocs (fail toward MORE matching). The command line around
+/// a heredoc, including any redirection target, is untouched.
+pub(crate) fn blank_data_heredoc_bodies(s: &str) -> String {
+    let pieces = scoped_pieces(s);
+    let mut out = s.to_string();
+    for caps in heredoc_open_re().captures_iter(s) {
+        let whole = caps.get(0).expect("group 0 always present on a match");
+        let dash = caps.get(1).is_some();
+        let Some(delim) = caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4)).map(|m| m.as_str()) else {
+            continue;
+        };
+        if heredoc_destination_interpreter_word(&pieces, whole.start()).is_some() {
+            continue; // code, not data
+        }
+        let Some(line_end) = s[whole.end()..].find('\n').map(|off| whole.end() + off) else {
+            continue;
+        };
+        let Some((bs, be)) = find_heredoc_body(s, line_end + 1, delim, dash) else {
+            continue;
+        };
+        let blanked: String = s[bs..be].chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect();
+        // Same byte length only when every char is one byte; rebuild by range otherwise.
+        out = format!("{}{}{}", &out[..bs], pad_to(&blanked, be - bs), &out[be..]);
+    }
+    out
+}
+
+/// `t` padded with spaces (or, for multi-byte input that shrank, extended) to
+/// exactly `len` bytes, so later byte offsets in the string stay valid.
+fn pad_to(t: &str, len: usize) -> String {
+    let mut s = t.to_string();
+    while s.len() < len {
+        s.push(' ');
+    }
+    s
+}
+
 /// Scans forward from `body_start` for a line whose content — after
 /// stripping a leading run of tabs when `strip_tabs` is set (the `<<-` form;
 /// per the design, this strips leading tabs on the *closing* line only, not

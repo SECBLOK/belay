@@ -16,6 +16,10 @@
   Pop $0
   nsExec::Exec 'taskkill /F /T /IM belay.exe'
   Pop $0
+  ; The Belay Router runs as belay-router.exe (installed next to belay.exe)
+  ; and locks that file the same way.
+  nsExec::Exec 'taskkill /F /T /IM belay-router.exe'
+  Pop $0
   Sleep 800
 !macroend
 

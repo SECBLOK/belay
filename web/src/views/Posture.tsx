@@ -6,6 +6,7 @@ import {
   AreaChart, Area, Tooltip, ResponsiveContainer,
 } from "recharts";
 import { getPosture, streamAudit, type PostureSummary } from "../lib/api";
+import { coalesce } from "../lib/coalesce";
 import { C, tip, Card, StatTile, Empty, useChartReflow } from "../components/dash";
 import StatusRing, { type RingState } from "../components/StatusRing";
 import TrustPanel from "../components/TrustPanel";
@@ -14,6 +15,7 @@ import { PawLoader } from "../components/Paw";
 import MascotEmpty from "../components/MascotEmpty";
 import ActivityFeed from "../components/ActivityFeed";
 import BootStartToggle from "../components/BootStartToggle";
+import RouterSetupToggle from "../components/RouterSetupToggle";
 import UpdateControl from "../components/UpdateControl";
 import { humanizeRule } from "../lib/humanize";
 import { Trans, useLingui } from "@lingui/react/macro";
@@ -212,12 +214,14 @@ export default function Posture() {
     let live = true;
     // A later success clears the error, so a transient blip does not strand
     // the tab; a persistent failure keeps saying so rather than spinning
-    // forever (see PostureUnavailable above).
-    const load = () => getPosture()
+    // forever (see PostureUnavailable above). Coalesced: each load re-reads
+    // the whole audit log, so a burst of events (the launch replay of past
+    // rows) costs at most two.
+    const load = coalesce(() => getPosture()
       .then((d) => { if (live) { setP(d); setErr(null); } })
       .catch((e: unknown) => {
         if (live) setErr(String((e as { message?: string })?.message ?? e));
-      });
+      }));
     load();
     // refresh on each new audit event so counters stay live, and keep the
     // last ~50 rows for the native desktop activity feed (newest first).
@@ -267,8 +271,10 @@ export default function Posture() {
           when no mute is active, so it never clutters a calm Overview. */}
       <MutedRulesPanel />
 
-      {/* Start-on-boot + update check (desktop only; render nothing in the web build) */}
+      {/* Start-on-boot, Claude Code routing + update check (desktop only; render
+          nothing in the web build) */}
       <BootStartToggle />
+      <RouterSetupToggle />
       <UpdateControl />
 
       {/* Native desktop live feed — verdict-accent rows, newest first */}
