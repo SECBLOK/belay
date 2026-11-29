@@ -56,6 +56,25 @@ it("renders a DestOwner chip for an egress bypass row's extracted destination", 
   await waitFor(() => expect(screen.getByText(/CLOUDFLARENET/)).toBeTruthy());
 });
 
+it("shows an MCP tool by its own name, in a column that cannot spill into the description", () => {
+  const mcpRows = [
+    { ts: "2026-06-26T16:00:00Z", tool: "mcp__ccd_turn__update_plan", input: {}, verdict: "allow", rules: [] },
+  ];
+  render(<ActivityFeed rows={mcpRows} />);
+  const cell = screen.getByTestId("feed-tool");
+  expect(cell.textContent).toBe("update_plan");
+  expect(cell.getAttribute("title")).toBe("mcp__ccd_turn__update_plan");
+  // A fixed-width cell that neither shrinks nor overflows: long names are cut
+  // with an ellipsis instead of being drawn over the next column.
+  expect(cell.className).toMatch(/\bshrink-0\b/);
+  expect(cell.className).toMatch(/\btruncate\b/);
+});
+
+it("keeps a built-in tool name as it is", () => {
+  render(<ActivityFeed rows={rows} />);
+  expect(screen.getAllByTestId("feed-tool").map((c) => c.textContent)).toEqual(["Bash", "Read"]);
+});
+
 it("renders no DestOwner chip for a non-egress row", () => {
   render(<ActivityFeed rows={rows} />);
   expect(api.enrichDest).not.toHaveBeenCalled();
