@@ -5,7 +5,8 @@ separate repository and installed next to `belay.exe`, and `belay router` /
 `belay model` run it as before. The router and belay-1 are not public yet:
 the downloads attached to this release are Belay without them. It also
 fixes a private key ending the agent's session. The code is that of
-[v0.3.2-rc.1](RELEASE_NOTES_v0.3.2-rc.1.md). Everything in [v0.3.1](RELEASE_NOTES_v0.3.1.md) still applies.
+[v0.3.2-rc.1](RELEASE_NOTES_v0.3.2-rc.1.md) plus one display fix.
+Everything in [v0.3.1](RELEASE_NOTES_v0.3.1.md) still applies.
 
 ## Changes
 
@@ -45,6 +46,11 @@ fixes a private key ending the agent's session. The code is that of
   number with its CVV) still blocks it. Values from a blocked request no
   longer enter the placeholder vault, so a block is decided the same way
   with or without the cache.
+- **Long tool names no longer run over the Live Activity text.** On the
+  Overview, an MCP tool such as `mcp__ccd_turn__update_plan` was drawn
+  across its row's description. MCP tools now show their own name
+  (`update_plan`, with the full name on hover), and a longer name is cut
+  with an ellipsis.
 
 ## Known limitations
 
@@ -84,8 +90,9 @@ belay-1:
   Claude Code's settings and the router's logon entry, left the user's
   other logon entries alone and left the running router up. On put both
   back and reused the running router.
-- Clippy (`-D warnings`) on both repositories, the desktop app and the web
-  code are as recorded for rc.1; only the version changed since.
+- Clippy (`-D warnings`) on both repositories and the desktop app are as
+  recorded for rc.1; only the version changed since. The web code changed
+  only by the Live Activity fix (see the last item).
 - The v0.3.2 installer, built from clean `v0.3.2` checkouts of both
   repositories: the `belay-router.exe` it bundles is byte-for-byte the
   router's own release build. Installed over rc.1, `belay.exe` and
@@ -101,3 +108,6 @@ belay-1:
   and the router's logon entry, left the user's other 16 logon entries alone
   and left the running router up; `belay router status` reported nothing
   routed and autostart off. On put both back and reused the running router.
+- The Live Activity fix came after the install checks above: the web
+  tests pass (400 in 55 files, two of them new for this fix) and the type
+  check is clean. It has not been seen in an installed build.
