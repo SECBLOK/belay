@@ -386,7 +386,8 @@ jobs:
           for p in usr/bin/belay usr/bin/belay-router usr/lib/Belay/models/belay-1/model.onnx \
                    usr/lib/Belay/models/belay-1/manifest.json usr/lib/Belay/models/belay-1/libonnxruntime.so \
                    usr/lib/Belay/LICENSES/belay-1-NOTICE.txt usr/lib/Belay/LICENSES/onnxruntime-LICENSE.txt; do
-            if ! grep -q " \./$p\$" <<<"$listing"; then
+            # dpkg-deb lists paths with or without a leading "./".
+            if ! grep -Eq " (\./)?$p\$" <<<"$listing"; then
               echo "::error::$p is not in the .deb"; echo "$listing" | grep -E 'usr/(bin|lib/Belay)/' >&2; exit 1
             fi
           done
