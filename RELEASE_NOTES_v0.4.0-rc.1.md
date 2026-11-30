@@ -53,6 +53,19 @@ still applies.
   packaging, and on Linux and macOS check that the package has the router,
   model and runtime where the router looks.
 
+## Fixes
+
+- **One blocked request no longer stops the session.** The agent sends its
+  whole conversation history with every request, and the router remembered a
+  blocked file read or tool result for the session, so every later request,
+  even "ok", was blocked with the same reasons until you used `/rewind` or
+  started a new conversation. The request that brings the content in is
+  still blocked. On later requests that content is withheld instead: its
+  text is replaced by a notice naming what was found, never the values, and
+  the rest of the request goes out. The audit log records these requests as
+  redacted, with the reason "withheld content blocked earlier in this
+  session".
+
 ## Known issues
 
 - **Not install-tested yet.** This release candidate is for installing and
