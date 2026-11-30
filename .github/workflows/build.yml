@@ -113,6 +113,34 @@ jobs:
       - name: Test unified belay binary (Windows/msvc)
         run: cargo test -p belay
 
+  # The Belay Router and the belay-1 classifier (belay-router/, its own Cargo
+  # workspace, built against ../daemon). ONNX Runtime is loaded at run time, so
+  # the model tests that need weights skip themselves here.
+  router:
+    name: router (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: belay-router
+
+      - name: Build belay-router
+        run: cargo build --manifest-path belay-router/Cargo.toml --bin belay-router
+
+      - name: Test router + classifier
+        run: cargo test --manifest-path belay-router/Cargo.toml --workspace
+
   # License compliance: every dependency's license must be compatible with
   # Belay's AGPL-3.0-or-later distribution (see deny.toml). Fails the build
   # on any GPL-2.0-only / SSPL / unknown-licensed crate entering the tree.
@@ -127,3 +155,11 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses
+
+      - name: Check dependency licenses (belay-router)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: belay-router/Cargo.toml
+          command: check licenses
+          arguments: --all-features
+          command-arguments: ""

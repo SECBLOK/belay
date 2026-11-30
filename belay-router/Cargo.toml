@@ -1,0 +1,58 @@
+[workspace]
+members = ["router", "classifier"]
+
+# ──────────────────────────────────────────────────────────────
+# The Belay Router: a local inspecting proxy between AI coding agents
+# (Claude Code, Codex) and their model APIs, and the belay-1 classifier it
+# runs. The workspace root is also the package of the `belay-router`
+# program, which the Belay installer puts next to `belay.exe`.
+#
+# `belay router ...` and `belay model ...` forward to this program, so its
+# commands keep the same shape: `belay-router router serve`, `belay-router
+# model pull`, and so on.
+#
+# Built against Belay's daemon crate (`belayd`, `../daemon` in this repository)
+# for Belay's shared paths and audit log.
+# ──────────────────────────────────────────────────────────────
+[package]
+name = "belay-router-bin"
+version = "0.3.2"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "The belay-router program: the Belay Router and the belay-1 model commands"
+publish = false
+
+[[bin]]
+name = "belay-router"
+path = "src/main.rs"
+
+[features]
+# The belay-1 model classifier. ONNX Runtime is loaded at run time (the
+# model folder's onnxruntime library or ORT_DYLIB_PATH), so this adds no
+# build-time download. `--no-default-features` builds a rules-only router.
+default = ["model"]
+model = ["belay-router/classifier-onnx", "belay-classifier/classifier-onnx"]
+
+[dependencies]
+belay-router = { path = "router" }
+belay-classifier = { path = "classifier" }
+# Belay's shared paths (data folder, models folder) and its audit log, which
+# the router writes so the Belay dashboard shows its decisions.
+belayd = { path = "../daemon", default-features = false }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Registry"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+fancy-regex = "0.13"
+sha2 = "0.10"
+unicode-normalization = "0.1"
