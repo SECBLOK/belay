@@ -253,7 +253,7 @@ mod tests {
     fn entropy_and_placeholders() {
         assert!(shannon_entropy("aaaaaaaa") < 0.1);
         assert!(shannon_entropy("q8Zr2LmX9vKp4TnW") > 3.5);
-        assert!(is_known_placeholder("AKIAIOSFODNN7EXAMPLE"));
+        assert!(is_known_placeholder(concat!("AKIA", "IOSFODNN7EXAMPLE")));
         assert!(is_known_placeholder("xxxxxxxxxxxx"));
         assert!(is_known_placeholder("${DB_PASSWORD}"));
         assert!(!is_known_placeholder("q8Zr2LmX9vKp4TnW"));

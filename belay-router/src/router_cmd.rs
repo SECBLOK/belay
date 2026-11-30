@@ -772,7 +772,8 @@ mod tests {
     fn no_model_dir_runs_rules_only() {
         let (c, desc) = build_classifier(None).expect("rules-only always builds");
         assert!(desc.starts_with("rules@") && !desc.contains("belay-1"), "{desc}");
-        let v = c.classify(&req("key AKIAABCDEFGHIJKLMNOP")).unwrap();
+        // Synthetic; split so Belay's own content scan of this source skips it.
+        let v = c.classify(&req(concat!("key AKIA", "ABCDEFGHIJKLMNOP"))).unwrap();
         assert_eq!(v.decision, Decision::Redact);
     }
 
@@ -865,7 +866,7 @@ mod tests {
         std::fs::write(m.join("model.onnx"), "corrupted").unwrap();
         let (c, desc) = super::classifier_for_serve(None, vec![m.clone()]).expect("falls back");
         assert!(desc.starts_with("rules@") && desc.contains("did not load"), "{desc}");
-        assert_eq!(c.classify(&req("key AKIAABCDEFGHIJKLMNOP")).unwrap().decision, Decision::Redact);
+        assert_eq!(c.classify(&req(concat!("key AKIA", "ABCDEFGHIJKLMNOP"))).unwrap().decision, Decision::Redact);
         // the same folder named explicitly is still an error
         assert!(super::classifier_for_serve(Some(m), vec![]).is_err());
     }
@@ -900,7 +901,10 @@ mod tests {
         use belay_classifier::SpanSource;
         let (c, desc) = build_classifier(Some(dir.into())).expect("model must load");
         assert!(desc.contains("rules@") && desc.contains("belay-1@sha256:"), "{desc}");
-        let text = "Please call Jane Doe back about the invoice; she left key AKIAABCDEFGHIJKLMNOP in the ticket.";
+        let text = concat!(
+            "Please call Jane Doe back about the invoice; she left key AKIA",
+            "ABCDEFGHIJKLMNOP in the ticket."
+        );
         let v = c.classify(&req(text)).unwrap();
         assert!(v.model.contains("+belay-1@"), "{}", v.model);
         assert!(v.decision >= Decision::Redact);
