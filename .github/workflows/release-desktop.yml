@@ -3,6 +3,9 @@ name: Desktop Installers
 # Builds the Tauri desktop installers on each platform's own native runner:
 #  - windows-installer (windows-latest): NSIS, Authenticode-signed if
 #    WINDOWS_CERTIFICATE is set, otherwise shipped unsigned (SmartScreen warns).
+#    Includes the Belay Router, the belay-1 model (0.2.0-rc1) and the ONNX
+#    Runtime DirectML build it runs on. The Linux and macOS installers do not
+#    include the router yet.
 #  - linux-installer (ubuntu-latest): .deb + .AppImage, unsigned (Linux has no
 #    installer-signing convention to speak of).
 #  - macos-installer (macos-latest, matrix over x86_64/aarch64): .dmg + .app
@@ -38,7 +41,12 @@ on:
     tags: ['v*']
   workflow_dispatch:
   pull_request:
-    paths: ['desktop/**', 'web/**', '.github/workflows/release-desktop.yml']
+    paths:
+      - 'desktop/**'
+      - 'web/**'
+      - 'belay-router/**'
+      - 'scripts/fetch-onnxruntime-directml.py'
+      - '.github/workflows/release-desktop.yml'
 
 permissions:
   contents: write   # only the tag -> release attach step uses it
@@ -85,6 +93,10 @@ jobs:
           node-version: '22'
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            belay-router -> target
 
       # Fetch a PREBUILT cargo-tauri (seconds) instead of compiling tauri-cli from
       # source (~19 min every run — cargo-installed binaries aren't restored by
@@ -116,14 +128,73 @@ jobs:
           mkdir -p desktop/src-tauri/binaries
           cp "target/release/belay.exe" "desktop/src-tauri/binaries/belay-${triple}.exe"
 
+      # The Belay Router, belay-1 and the ONNX Runtime it runs on, laid out the
+      # way scripts/build-windows-installer.ps1 does for a local build:
+      #  - belay-router.exe next to belay.exe (`belay router` / `belay model`
+      #    forward to it);
+      #  - <install dir>\models\belay-1\ with the model files and the ONNX
+      #    Runtime DLLs, which the router uses when no pulled model exists;
+      #  - DirectML.dll next to the programs as well: Windows resolves
+      #    onnxruntime.dll's own dependencies from the program's folder, and
+      #    would otherwise load the older DirectML.dll from System32.
+      # belay-1 is the release pinned in the router (0.2.0-rc1, Apache-2.0,
+      # SECBLOK/belay_model): `model pull` checks its manifest against the pin
+      # and every file against the manifest. ONNX Runtime comes from its pinned
+      # PyPI wheel. The licences of both go into LICENSES\.
+      - name: Build belay-router + stage belay-1 and ONNX Runtime
+        run: |
+          set -euo pipefail
+          stage=desktop/src-tauri/models-staging
+          rm -rf "$stage"
+          mkdir -p "$stage/ort" "$stage/licenses"
+          cargo build --release --manifest-path belay-router/Cargo.toml --bin belay-router
+          cp belay-router/target/release/belay-router.exe "$stage/"
+          "$stage/belay-router.exe" --version
+          "$stage/belay-router.exe" model pull --dir "$stage"
+          python -I scripts/fetch-onnxruntime-directml.py "$stage/ort"
+          cp "$stage"/ort/*.dll "$stage/belay-1/"
+          cp "$stage/ort/DirectML.dll" "$stage/"
+          cp "$stage"/ort/onnxruntime-*.txt "$stage/licenses/"
+          for f in LICENSE NOTICE; do
+            curl -fsSL "https://raw.githubusercontent.com/SECBLOK/belay_model/v0.2.0-rc1/$f" -o "$stage/licenses/belay-1-$f.txt"
+          done
+          rm -rf "$stage/ort"
+          find "$stage" -type f | sort
+
+      # Load the staged model with the staged ONNX Runtime and classify one
+      # synthetic text, so an installer whose model or runtime does not load
+      # never gets built. CPU: the runner has no GPU.
+      - name: Check the staged model loads
+        env:
+          BELAY_ROUTER_TEST_MODEL: ${{ github.workspace }}\desktop\src-tauri\models-staging\belay-1
+          BELAY_MODEL_DEVICE: cpu
+        run: >
+          cargo test --release --manifest-path belay-router/Cargo.toml --bin belay-router
+          a_model_dir_runs_rules_and_belay_1_together -- --nocapture
+
       # beforeBuildCommand is bash-only and Tauri runs it via cmd on Windows, so
       # override it to a no-op (we already built the frontend + sidecar). Force the
       # NSIS bundle regardless of the config's targets list, and skip the updater
-      # artifact (its minisign key is a separate release secret).
+      # artifact (its minisign key is a separate release secret). The override
+      # also adds the staged router, model, runtime and licences as resources.
       - name: Build NSIS installer (unsigned)
         working-directory: desktop/src-tauri
         run: |
-          echo '{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}' > ci-override.json
+          python -I - <<'EOF'
+          import json, pathlib
+          stage = pathlib.Path("models-staging")
+          res = dict(json.loads(pathlib.Path("tauri.conf.json").read_text())["bundle"]["resources"])
+          res["models-staging/belay-router.exe"] = "belay-router.exe"
+          res["models-staging/DirectML.dll"] = "DirectML.dll"
+          for f in sorted((stage / "belay-1").iterdir()):
+              res[f"models-staging/belay-1/{f.name}"] = f"models/belay-1/{f.name}"
+          for f in sorted((stage / "licenses").iterdir()):
+              res[f"models-staging/licenses/{f.name}"] = f"LICENSES/{f.name}"
+          cfg = {"build": {"beforeBuildCommand": ""},
+                 "bundle": {"createUpdaterArtifacts": False, "resources": res}}
+          pathlib.Path("ci-override.json").write_text(json.dumps(cfg, indent=1))
+          print(json.dumps(res, indent=1))
+          EOF
           cargo tauri build --bundles nsis --config ci-override.json
 
       - name: Locate installer

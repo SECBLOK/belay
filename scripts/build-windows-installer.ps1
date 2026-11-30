@@ -19,9 +19,12 @@
 # %ProgramData%\Belay\models\belay-1 (where `belay model pull` puts it).
 # ONNX Runtime default: the folder of $env:ORT_DYLIB_PATH, else the model folder.
 #
-# belay-1 is PRIVATE: an installer built with it contains the model weights.
-# Do not publish it. The model is staged into a git-ignored folder for the
-# build and removed afterwards; it is never added to tauri.conf.json.
+# The installer contains whatever model is in that folder. Release installers
+# are built by .github/workflows/release-desktop.yml with the public belay-1
+# release pinned in the router (0.2.0-rc1, Apache-2.0); a local build with any
+# other model (e.g. the private 0.1.0-rc1) must not be published, and the
+# script says so at the end. The model is staged into a git-ignored folder for
+# the build and removed afterwards; it is never added to tauri.conf.json.
 #
 # Output: dist\Belay_<version>_x64-setup.exe and its .sha256.
 param(
@@ -136,4 +139,13 @@ $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower()
 Write-Host ""
 Write-Host "Built dist\$name" -ForegroundColor Green
 Write-Host "SHA256 $hash"
-if ($bundleModel) { Write-Host 'Contains the private belay-1 model: do not publish this installer.' -ForegroundColor Yellow }
+if ($bundleModel) {
+    # The public release: belay-1 0.2.0-rc1 (SECBLOK/belay_model, Apache-2.0).
+    $publicManifest = 'fe553020652513941fcfeb85abe066bfca25dda0c9bf58cf76d161134ac8d02c'
+    $manifest = (Get-FileHash (Join-Path $ModelDir 'manifest.json') -Algorithm SHA256).Hash.ToLower()
+    if ($manifest -eq $publicManifest) {
+        Write-Host 'Contains belay-1 0.2.0-rc1 (public, Apache-2.0).'
+    } else {
+        Write-Host "Contains a belay-1 bundle that is not the public release (manifest $($manifest.Substring(0, 16))...): do not publish this installer." -ForegroundColor Yellow
+    }
+}

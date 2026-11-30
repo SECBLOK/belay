@@ -21,12 +21,22 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// Released bundles: (name, SHA-256 of its `manifest.json`). Any other bundle needs `--sha256`.
-pub const PINNED: &[(&str, &str)] = &[
-    // belay-1 0.1.0-rc1 (2026-11-26): r2b s5 weights, fp32 ONNX with the lean attention export,
-    // real-data SECRET cap 0.506, rules on, INJECTION.PROMPT off.
-    ("belay-1", "4a6efda92fdd303d7acc02b0ac0becfd6044704d06617b50663b0d370eadcf45"),
+/// Released bundles: (name, SHA-256 of its `manifest.json`, where it is published). Any other
+/// bundle needs `--sha256`.
+pub const PINNED: &[(&str, &str, &str)] = &[
+    // belay-1 0.2.0-rc1 (2026-11-30): fp32 ONNX, rules on, INJECTION.PROMPT off. Apache-2.0,
+    // published as release assets of SECBLOK/belay_model.
+    (
+        "belay-1",
+        "fe553020652513941fcfeb85abe066bfca25dda0c9bf58cf76d161134ac8d02c",
+        "https://github.com/SECBLOK/belay_model/releases/download/v0.2.0-rc1",
+    ),
 ];
+
+/// Where the pinned release named `name` is published, if there is one.
+pub fn pinned_url(name: &str) -> Option<&'static str> {
+    PINNED.iter().find(|(n, _, _)| *n == name).map(|(_, _, url)| *url)
+}
 
 /// Files the runtime needs in every bundle.
 const REQUIRED: &[&str] = &["calibration.json", "labels.json", "tokenizer.json"];
@@ -85,8 +95,8 @@ pub fn expected_manifest(name: &str, explicit: Option<&str>) -> Result<String, S
     }
     PINNED
         .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, h)| h.to_string())
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, h, _)| h.to_string())
         .ok_or_else(|| format!("no pinned release named {name}: pass --sha256 <SHA-256 of its manifest.json>"))
 }
 
@@ -450,5 +460,8 @@ mod tests {
         assert!(expected_manifest("not-released", None).unwrap_err().contains("--sha256"));
         let pinned = expected_manifest("belay-1", None).unwrap();
         assert!(pinned.len() == 64 && pinned.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        let url = pinned_url("belay-1").unwrap();
+        assert!(matches!(Source::parse(url).unwrap(), Source::Url(_)), "{url}");
+        assert_eq!(pinned_url("not-released"), None);
     }
 }

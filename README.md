@@ -293,12 +293,17 @@ global git `user.name` / `user.email`, or from `BELAY_IDENTITY_NAMES`,
 `BELAY_IDENTITY=off` turns this off.
 
 **belay-1 (preview)** is published on its own, under Apache-2.0, in
-[SECBLOK/belay_model](https://github.com/SECBLOK/belay_model). With the router
-installed, download and install it with:
+[SECBLOK/belay_model](https://github.com/SECBLOK/belay_model). The Windows
+installer includes it. Elsewhere, with the router installed, this downloads it
+from there, checks it against the hash pinned in the router and installs it:
 
 ```bash
-belay model pull --from https://github.com/SECBLOK/belay_model/releases/download/v0.2.0-rc1 --sha256 fe553020652513941fcfeb85abe066bfca25dda0c9bf58cf76d161134ac8d02c
+belay model pull
 ```
+
+The model needs ONNX Runtime: the Windows installer ships it, and on other
+systems the router looks next to the model, next to `belay`, or at
+`ORT_DYLIB_PATH`.
 
 Without it the router runs the rule-based classifier only; its startup line
 names the classifier in use.
@@ -308,7 +313,9 @@ names the classifier in use.
 The router is a separate program, `belay-router`. Its source is in the
 [`belay-router/`](belay-router/) folder of this repository, as its own Cargo
 workspace (`cargo build --release --manifest-path belay-router/Cargo.toml`).
-The binaries attached to GitHub releases include neither it nor belay-1 yet.
+From the next release, the Windows installer (`belay-setup-x64.exe`) includes
+the router, belay-1 and ONNX Runtime with DirectML. The Linux and macOS
+downloads do not include the router yet.
 Where it is installed next to `belay`, `belay router ...` and
 `belay model ...` run it with the same arguments. Where it is not, those
 commands say so and exit with code 3, and the desktop app hides its routing
