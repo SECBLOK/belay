@@ -1,0 +1,31 @@
+[package]
+license = "AGPL-3.0-or-later"
+name = "belay-router"
+version = "0.1.0"
+edition = "2021"
+description = "Belay Router: local inspecting reverse proxy between AI coding agents and their model APIs"
+
+[features]
+default = []
+# Forwarded to belay-classifier: compiles the belay-1 ModelClassifier (ONNX Runtime loaded at run time).
+classifier-onnx = ["belay-classifier/classifier-onnx"]
+
+[dependencies]
+belay-classifier = { path = "../classifier" }
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hmac = "0.12"
+aho-corasick = "1"
+flate2 = "1"
+getrandom = "0.2"
+toml_edit = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "test-util"] }

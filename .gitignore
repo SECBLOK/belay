@@ -25,6 +25,7 @@ web/dist/
 desktop/.tauri/
 desktop/node_modules/
 desktop/src-tauri/target/
+belay-router/target/
 
 # Tauri sidecar binaries (built from `cargo build --release --bin belay`, regenerated)
 desktop/src-tauri/binaries/

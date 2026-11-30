@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["sensor", "daemon", "channels", "server", "auth", "scanner", "manage", "advisory-gen", "transport", "skillscan"]
-exclude = ["daemon-ebpf", "desktop/src-tauri"]
+exclude = ["daemon-ebpf", "desktop/src-tauri", "belay-router"]
 
 # ──────────────────────────────────────────────────────────────
 # Phase 11 Task 7: the workspace root is ALSO a package whose single binary

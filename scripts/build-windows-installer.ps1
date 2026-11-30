@@ -3,17 +3,17 @@
 # and the belay-1 model: one installer with everything in it.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1
-#       [-RouterDir <belay-router checkout>]
+#       [-RouterDir <belay-router folder>]
 #       [-ModelDir <folder holding manifest.json, model.onnx, ...>]
 #       [-OrtDir <folder holding onnxruntime.dll, DirectML.dll, ...>]
 #       [-AllowNoModel]   # build the router without belay-1 (rules only)
 #       [-NoRouter]       # no router, no model
 #
-# The Belay Router is its own program, built from the belay-router
-# repository (default: a checkout named belay-router next to this one). It
-# builds against the Belay checkout next to it (its ../belay), which must be
-# this same version of Belay. It is installed as belay-router.exe next to
-# belay.exe, which forwards `belay router` and `belay model` to it.
+# The Belay Router is its own program, built from the belay-router folder of
+# this repository (default; -RouterDir points elsewhere). It builds against
+# this repository's daemon crate (its ../daemon). It is installed as
+# belay-router.exe next to belay.exe, which forwards `belay router` and
+# `belay model` to it.
 #
 # Model folder default: $env:BELAY_MODELS_DIR\belay-1, else
 # %ProgramData%\Belay\models\belay-1 (where `belay model pull` puts it).
@@ -45,9 +45,9 @@ $modelFiles = @('manifest.json', 'model.onnx', 'labels.json', 'calibration.json'
 $ortFiles = @('onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'DirectML.dll')
 $bundleModel = $false
 if (-not $NoRouter) {
-    if (-not $RouterDir) { $RouterDir = Join-Path (Split-Path -Parent $root) 'belay-router' }
+    if (-not $RouterDir) { $RouterDir = Join-Path $root 'belay-router' }
     if (-not (Test-Path (Join-Path $RouterDir 'Cargo.toml'))) {
-        throw "belay-router checkout not found at $RouterDir. Pass -RouterDir, or -NoRouter for an installer without the router."
+        throw "belay-router not found at $RouterDir. Pass -RouterDir, or -NoRouter for an installer without the router."
     }
     $RouterDir = (Resolve-Path $RouterDir).Path
     if (-not $ModelDir) {

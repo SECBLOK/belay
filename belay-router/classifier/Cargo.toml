@@ -1,0 +1,33 @@
+[package]
+license = "AGPL-3.0-or-later"
+name = "belay-classifier"
+version = "0.1.0"
+edition = "2021"
+description = "Belay content classifier: the Classifier trait, the deterministic RuleClassifier, and the belay-1 ModelClassifier"
+
+[features]
+default = []
+# Pure post-model pipeline (decode, policy, evidence, Stage-0 view): no ONNX dependency.
+model-core = ["dep:fancy-regex", "dep:regex-syntax"]
+# The belay-1 ONNX model classifier: tokenizer + ONNX Runtime. ONNX Runtime is
+# loaded at run time (`load-dynamic`: the model directory's onnxruntime library
+# or ORT_DYLIB_PATH), so nothing is downloaded at build time and the default
+# tree never grows.
+classifier-onnx = ["model-core", "dep:ort", "dep:tokenizers", "dep:sha2"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+fancy-regex = { workspace = true, optional = true }
+# Unicode general-category / age tables for the Stage-0 view's Python-exact char predicates
+# (already in the tree through `regex`).
+regex-syntax = { version = "0.8", optional = true }
+unicode-normalization = { workspace = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "cuda", "directml"], optional = true }
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"], optional = true }
+sha2 = { workspace = true, optional = true }
+
+[[example]]
+name = "model_bench"
+required-features = ["classifier-onnx"]

@@ -292,22 +292,31 @@ global git `user.name` / `user.email`, or from `BELAY_IDENTITY_NAMES`,
 `BELAY_IDENTITY_FIRST_NAMES` and `BELAY_IDENTITY_EMAILS` (`;`-separated);
 `BELAY_IDENTITY=off` turns this off.
 
-**belay-1 is not distributed yet (preview).** Without it the router runs the
-rule-based classifier only; its startup line names the classifier in use.
+**belay-1 (preview)** is published on its own, under Apache-2.0, in
+[SECBLOK/belay_model](https://github.com/SECBLOK/belay_model). With the router
+installed, download and install it with:
+
+```bash
+belay model pull --from https://github.com/SECBLOK/belay_model/releases/download/v0.2.0-rc1 --sha256 fe553020652513941fcfeb85abe066bfca25dda0c9bf58cf76d161134ac8d02c
+```
+
+Without it the router runs the rule-based classifier only; its startup line
+names the classifier in use.
 
 ### Availability
 
-The router is a separate program, `belay-router`. Its source is not public
-yet, and the binaries attached to GitHub releases include neither it nor
-belay-1. Where it is installed next to `belay`, `belay router ...` and
+The router is a separate program, `belay-router`. Its source is in the
+[`belay-router/`](belay-router/) folder of this repository, as its own Cargo
+workspace (`cargo build --release --manifest-path belay-router/Cargo.toml`).
+The binaries attached to GitHub releases include neither it nor belay-1 yet.
+Where it is installed next to `belay`, `belay router ...` and
 `belay model ...` run it with the same arguments. Where it is not, those
 commands say so and exit with code 3, and the desktop app hides its routing
 switch. The commands in the rest of this section need the router.
 
 On Windows, `scripts/build-windows-installer.ps1 -NoRouter` builds the
-desktop installer from this repository alone. Given a `belay-router`
-checkout (`-RouterDir`, by default `belay-router` next to this checkout),
-it bundles the router as well, and belay-1 if it finds the model and ONNX Runtime files (in
+desktop installer without the router. Without `-NoRouter` it also builds
+the router from `belay-router/` (or `-RouterDir`) and bundles it, and belay-1 if it finds the model and ONNX Runtime files (in
 `$env:BELAY_MODELS_DIR\belay-1` or `%ProgramData%\Belay\models\belay-1` by
 default); `-AllowNoModel` lets the build go ahead without them, giving a
 rules-only router. When you upgrade an install built this way, the Belay
