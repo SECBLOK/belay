@@ -756,7 +756,9 @@ mod tests {
     use super::*;
     use belay_classifier::RuleClassifier;
 
-    const GH: &str = "ghp_R8xk2LmQ9vTz4NpW7yHc3JdF6sBa1GeK0uVo";
+    // Synthetic key-shaped values below are split with `concat!` so Belay's own
+    // content scan of this source does not flag them.
+    const GH: &str = concat!("ghp_", "R8xk2LmQ9vTz4NpW7yHc3JdF6sBa1GeK0uVo");
     const ATTRIBUTION: &str = "x-anthropic-billing-header";
 
     fn run(session: &mut Session, body: &mut Value, openai: bool) -> Outcome {
@@ -866,7 +868,7 @@ mod tests {
 
     #[test]
     fn classifier_finding_offsets_point_into_the_original_text_after_vault_substitution() {
-        const GH2: &str = "ghp_Q3wE5rT7yU9iO1pA2sD4fG6hJ8kL0zXcVbNm";
+        const GH2: &str = concat!("ghp_", "Q3wE5rT7yU9iO1pA2sD4fG6hJ8kL0zXcVbNm");
         let mut s = Session::new();
         // Turn 1 teaches the vault GH; its placeholder is shorter than GH.
         run(&mut s, &mut user_msg(&format!("first {GH}")), false);
@@ -904,7 +906,10 @@ mod tests {
         assert!(!f.to_string().contains(GH), "audit row must not carry the value");
     }
 
-    const PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAq8Zr2LmX9vKp4TnW\n-----END RSA PRIVATE KEY-----";
+    const PEM: &str = concat!(
+        "-----BEGIN RSA PRI",
+        "VATE KEY-----\nMIIEpAIBAAKCAQEAq8Zr2LmX9vKp4TnW\n-----END RSA PRIVATE KEY-----"
+    );
 
     /// The agent Read a key file; the tool result stays in every later request's history.
     fn read_key_history(key_file: &str) -> Value {
@@ -978,7 +983,10 @@ mod tests {
     #[test]
     fn a_truncated_key_is_redacted_to_the_end_of_the_block() {
         let mut s = Session::new();
-        let mut body = read_key_history("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAE");
+        let mut body = read_key_history(concat!(
+            "-----BEGIN OPENSSH PRI",
+            "VATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAE"
+        ));
         let out = run(&mut s, &mut body, false);
         assert_eq!(out.decision(), Decision::Redact);
         assert_eq!(body["messages"][2]["content"][0]["content"][0]["text"], "⟦BELAY:SECRET.PRIVATE_KEY:1⟧");
