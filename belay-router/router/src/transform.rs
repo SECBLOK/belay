@@ -16,12 +16,16 @@
 //! wrote it); it only gets the vault pass, which turns values the router
 //! restored into the stream back into the placeholders the upstream emitted.
 //!
-//! Blocks stick: a blocked block stays in the agent's history, so the cache
-//! returns its Block on every later turn. So that this does not depend on the
-//! cache, a blocked block's values never enter the vault (otherwise the next
-//! request would replace them before classification and go out). Private keys
-//! are the exception to the classifier's Block: they are redacted like other
-//! secrets, and the block is decided on its text with the keys replaced.
+//! Blocks are withheld afterwards: the request that brings a blocked block in
+//! is blocked, but the block stays in the agent's history, which the agent
+//! sends again with every later request. On those requests the block is
+//! withheld instead: its text is replaced by a notice naming what was found
+//! (never the values) and the rest of the request goes out, so one blocked
+//! read does not end the session. A blocked block's values never enter the
+//! vault (otherwise a later request would replace them before classification
+//! and go out). Private keys are the exception to the classifier's Block: they
+//! are redacted like other secrets, and the block is decided on its text with
+//! the keys replaced.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -95,13 +99,30 @@ fn to_original(p: usize, moves: &[(usize, usize)]) -> usize {
 pub struct Session {
     pub vault: Vault,
     cache: HashMap<[u8; 32], Cached>,
+    /// Blocks this session blocked, by the same key as `cache`: withheld on every later request
+    /// that sends them again. Kept apart from `cache` so `clear_block_cache` does not lift it.
+    withheld: HashMap<[u8; 32], Cached>,
     pub last_used: Instant,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Session { vault: Vault::new(), cache: HashMap::new(), last_used: Instant::now() }
+        Session { vault: Vault::new(), cache: HashMap::new(), withheld: HashMap::new(), last_used: Instant::now() }
     }
+}
+
+/// The audit reason for a block withheld because it was blocked earlier in the session.
+fn withheld_reason(reasons: &[String]) -> String {
+    format!("withheld content blocked earlier in this session ({})", reasons.join("; "))
+}
+
+/// What the upstream gets in place of a withheld block. Names what was found, never the values.
+fn withheld_notice(reasons: &[String]) -> String {
+    format!(
+        "[Belay withheld this content: it was blocked earlier in this session ({}). \
+         It was not sent. The user can see what was found in Belay's activity log.]",
+        reasons.join("; ")
+    )
 }
 
 impl Session {
@@ -257,6 +278,21 @@ impl<'a> Ctx<'a> {
         h.update(text.as_bytes());
         let key: [u8; 32] = h.finalize().into();
 
+        // Blocked on an earlier request: withhold it and let the rest of this request go.
+        if let Some(w) = self.session.withheld.get(&key).cloned() {
+            self.out.blocks_cached += 1;
+            self.out.raise(Decision::Redact, &[withheld_reason(&w.reasons)]);
+            self.out.modified = true;
+            self.out.cached_findings_total += w.found;
+            for f in &w.findings {
+                if self.out.cached_findings.len() >= MAX_FINDINGS {
+                    break;
+                }
+                self.out.cached_findings.push(f.json(at));
+            }
+            return Some(withheld_notice(&w.reasons));
+        }
+
         if let Some(c) = self.session.cache.get(&key).cloned() {
             self.out.blocks_cached += 1;
             self.out.raise(c.decision, &c.reasons);
@@ -410,7 +446,14 @@ impl<'a> Ctx<'a> {
         }
         let n = found.len();
         found.truncate(MAX_FINDINGS);
-        self.session.cache.insert(key, Cached { output: output.clone(), decision, reasons, findings: found, found: n });
+        let cached = Cached { output: output.clone(), decision, reasons, findings: found, found: n };
+        if decision == Decision::Block {
+            if self.session.withheld.len() >= MAX_CACHE_ENTRIES {
+                self.session.withheld.clear();
+            }
+            self.session.withheld.insert(key, cached.clone());
+        }
+        self.session.cache.insert(key, cached);
         output
     }
 
@@ -1002,18 +1045,59 @@ mod tests {
         assert!(s.vault.is_empty(), "a blocked block's values must not enter the vault");
     }
 
-    /// Without this, the blocked attempt taught the vault the card and CVV, and the next request
-    /// (with the block cache off) replaced them before classification and went out.
+    /// 2026-11-30: one blocked tool result blocked every later request in the session, "ok"
+    /// included, because the agent sends its whole history each time. The request that brings the
+    /// content in is blocked; on every later request that block is withheld (its text replaced by
+    /// a notice naming what was found, never the values) and the rest of the request goes out.
     #[test]
-    fn a_blocked_block_blocks_the_same_way_with_or_without_the_cache() {
+    fn a_blocked_block_is_withheld_on_later_requests_so_the_session_goes_on() {
+        const CARD: &str = "pan=4539148803436467 cvv: 123";
+        let with_reply = |reply: &str| {
+            let mut body = read_key_history(CARD);
+            body["messages"].as_array_mut().unwrap().push(json!({"role": "user", "content": reply}));
+            body
+        };
+        let mut s = Session::new();
+        let first = run(&mut s, &mut read_key_history(CARD), false);
+        assert_eq!(first.decision(), Decision::Block);
+
+        let mut sent = Vec::new();
+        for attempt in 0..3 {
+            if attempt == 2 {
+                s.cache.clear(); // the per-request ablation: withholding must not depend on the cache
+            }
+            let mut body = with_reply("ok");
+            let out = run(&mut s, &mut body, false);
+            assert_eq!(out.decision(), Decision::Redact, "attempt {attempt}: {:?}", out.reasons);
+            assert!(out.reasons.iter().any(|r| r.starts_with("withheld")), "attempt {attempt}: {:?}", out.reasons);
+            let notice = body["messages"][2]["content"][0]["content"][0]["text"].as_str().unwrap().to_string();
+            assert!(notice.starts_with("[Belay withheld this content"), "{notice}");
+            assert!(notice.contains("card number with security code"), "the notice names what was found: {notice}");
+            assert_eq!(body["messages"][3]["content"], "ok", "the rest of the request goes out unchanged");
+            let bytes = serde_json::to_string(&body).unwrap();
+            assert!(!bytes.contains("4539148803436467"), "attempt {attempt}: the card left the machine");
+            sent.push(bytes);
+        }
+        assert!(sent.windows(2).all(|w| w[0] == w[1]), "every later request sends the same bytes");
+        assert!(s.vault.is_empty(), "a withheld block's values never enter the vault");
+    }
+
+    /// Without this, the blocked attempt taught the vault the card and CVV, and the next request
+    /// (with the block cache off) replaced them before classification and went out. The first
+    /// attempt is blocked; the later ones withhold the block, with or without the cache.
+    #[test]
+    fn a_blocked_block_never_teaches_the_vault_with_or_without_the_cache() {
         let mut s = Session::new();
         for attempt in 0..3 {
             if attempt == 2 {
                 s.cache.clear();
             }
-            let out = run(&mut s, &mut user_msg("pan=4539148803436467 cvv: 123"), false);
-            assert_eq!(out.decision(), Decision::Block, "attempt {attempt}");
+            let mut body = user_msg("pan=4539148803436467 cvv: 123");
+            let out = run(&mut s, &mut body, false);
+            let expect = if attempt == 0 { Decision::Block } else { Decision::Redact };
+            assert_eq!(out.decision(), expect, "attempt {attempt}");
             assert!(s.vault.is_empty(), "attempt {attempt}: a blocked block's values must not enter the vault");
+            assert!(!serde_json::to_string(&body).unwrap().contains("4539148803436467") || attempt == 0);
         }
         // Values the session learned before are kept, and a later redaction numbers from where it was.
         run(&mut s, &mut user_msg(&format!("token {GH}")), false);

@@ -16,7 +16,7 @@ members = ["router", "classifier"]
 # ──────────────────────────────────────────────────────────────
 [package]
 name = "belay-router-bin"
-version = "0.3.2"
+version = "0.4.0-rc.1"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "The belay-router program: the Belay Router and the belay-1 model commands"
