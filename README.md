@@ -426,15 +426,18 @@ Options for `belay router serve`:
 | `--observe` | Classify and audit only. The original bytes are forwarded and nothing is blocked or restored. Same as `--profile observe`. |
 | `--restore secrets\|all\|none` | Which placeholders are put back in responses (default `secrets`: `SECRET.*` values and the owner's own identity). |
 | `--reject-count-tokens` | Answer `count_tokens` with 404 instead of redacting it. Claude Code then estimates locally. |
-| `--model <dir>` | Run belay-1 from this directory with the rules (needs a `belay-router` built with its `model` feature, as the installer's is). The directory holds the ONNX export and its `manifest.json`, and every file is SHA-256 checked. A directory given here or in `$BELAY_MODEL_DIR` must load, or the router refuses to start. Without either, the router tries belay-1 in the models folders (`belay model path` lists them; `$BELAY_MODELS_DIR` replaces them), then a copy in a `models` folder next to the router program; a copy that cannot load (a failed file check, no ONNX Runtime) is skipped with a warning, and if none loads the router runs rules only. ONNX Runtime (`onnxruntime.{dll,so,dylib}`) is looked for next to the model, then at `$ORT_DYLIB_PATH`, then next to the router program. `$BELAY_MODEL_DEVICE` picks `auto` (default: CUDA, then DirectML on Windows, then CPU), `cpu`, `cuda[:N]` or `directml[:N]`. |
+| `--model <dir>` | Run belay-1 from this directory with the rules (needs a `belay-router` built with its `model` feature, as the installer's is). The directory holds the ONNX export and its `manifest.json`, and every file is SHA-256 checked. A directory given here or in `$BELAY_MODEL_DIR` must load, or the router refuses to start. Without either, the router tries belay-1 in the models folders (`belay model path` lists them; `$BELAY_MODELS_DIR` replaces them), then the copy an installer bundled (in a `models` folder next to the router program on Windows, in `/usr/lib/Belay` on Linux, in `Contents/Resources` on macOS); a copy that cannot load (a failed file check, no ONNX Runtime) is skipped with a warning, and if none loads the router runs rules only. ONNX Runtime (`onnxruntime.dll`, `libonnxruntime.so` or `libonnxruntime.dylib`) is looked for next to the model, then at `$ORT_DYLIB_PATH`, then where the installer bundled it. `$BELAY_MODEL_DEVICE` picks `auto` (default: CUDA, then DirectML on Windows, then CPU), `cpu`, `cuda[:N]` or `directml[:N]`. |
 
-**A block lasts for the rest of the session.** Content the agent has read stays
-in its conversation history, so every later request carries it and is blocked
-the same way, whatever the agent retries. To go on, remove that turn (in Claude
-Code, `/rewind` to before it) or start a new conversation. A blocked block's
-values are never added to the session vault, so this does not change with
-retries or caching. Private keys are redacted rather than blocked for this
-reason: one `Read` of a key file used to end the session. The key leaves as
+**A block is withheld afterwards, so the session goes on.** The request that
+brings blocked content in (a file read, a tool result, a prompt) is blocked and
+the agent shows the error. That content stays in the agent's conversation
+history, which it sends again with every later request. On those requests the
+router withholds it: its text is replaced by a notice naming what was found
+(for example "card number with security code"), never the values, and the rest
+of the request goes out. So after a block you can carry on (even with "ok"), and
+the model only learns that Belay withheld something. A blocked block's values
+are never added to the session vault, and withholding does not depend on the
+router's cache. Private keys are redacted rather than blocked: the key leaves as
 `⟦BELAY:SECRET.PRIVATE_KEY:n⟧` and the audit row records it. The block is
 decided on the text with its keys replaced, so a key next to a card number and
 its CVV is still blocked.

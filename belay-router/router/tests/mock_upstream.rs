@@ -294,25 +294,42 @@ async fn redacts_upstream_restores_downstream_and_keeps_prefix_stable() {
     assert!(!all.contains("sk-ant-oat01-client-credential"));
 }
 
+/// The request that brings a card and its CVV in is blocked before it leaves the machine. The
+/// agent sends that message again with everything it sends next (2026-11-30: one blocked read
+/// then blocked "ok" and every other turn); there it is withheld and the rest goes out.
 #[tokio::test]
-async fn card_with_cvv_is_blocked_before_leaving_the_machine_on_every_retry() {
+async fn card_with_cvv_is_blocked_before_leaving_the_machine_then_withheld_so_the_session_goes_on() {
     let h = start(Profile::Balanced).await;
-    let body = json!({"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content":
-        "charge pan=4539148803436467 cvv: 123"}]});
-    for _ in 0..2 {
-        let resp = h.post("/v1/messages", &body).send().await.unwrap();
-        assert_eq!(resp.status(), 400);
-        assert_eq!(resp.headers()["x-should-retry"], "false");
-        let err: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
-        assert_eq!(err["type"], "error");
-        assert_eq!(err["error"]["type"], "invalid_request_error");
-        let msg = err["error"]["message"].as_str().unwrap();
-        assert!(msg.starts_with("Belay blocked this request: card number with security code"), "{msg}");
-    }
+    let card = json!({"role": "user", "content": "charge pan=4539148803436467 cvv: 123"});
+    let body = json!({"model": "m", "max_tokens": 1, "messages": [card]});
+    let resp = h.post("/v1/messages", &body).send().await.unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.headers()["x-should-retry"], "false");
+    let err: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(msg.starts_with("Belay blocked this request: card number with security code"), "{msg}");
     assert!(h.seen().is_empty(), "blocked request must not reach the upstream");
+
+    let next = json!({"model": "m", "max_tokens": 1, "messages": [card, {"role": "user", "content": "ok"}]});
+    let resp = h.post("/v1/messages", &next).send().await.unwrap();
+    assert_eq!(resp.status(), 200, "the next turn goes on");
+    resp.text().await.unwrap();
+    let seen = h.seen();
+    assert_eq!(seen.len(), 1);
+    let sent = String::from_utf8_lossy(&seen[0].body).to_string();
+    assert!(!sent.contains("4539148803436467"), "the card must never reach the upstream: {sent}");
+    let up: Value = serde_json::from_slice(&seen[0].body).unwrap();
+    let notice = up["messages"][0]["content"].as_str().unwrap();
+    assert!(notice.starts_with("[Belay withheld this content") && notice.contains("card number with security code"), "{notice}");
+    assert_eq!(up["messages"][1]["content"], "ok");
+
     let rows = h.audit.rows.lock().unwrap().clone();
     assert_eq!(rows[0]["verdict"], "deny");
     assert_eq!(rows[0]["forwarded"], "blocked");
+    assert_eq!(rows[1]["forwarded"], "redacted");
+    assert!(rows[1]["reasons"].to_string().contains("withheld content blocked earlier"), "{}", rows[1]);
 }
 
 /// E1 (2026-11-29): a Read of a key file used to block the request, and the agent's retries and
