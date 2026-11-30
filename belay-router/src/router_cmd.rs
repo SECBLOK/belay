@@ -24,7 +24,9 @@ pub enum ModelCmd {
         #[arg(default_value = "belay-1")]
         name: String,
         /// Where the bundle is: an https:// base URL (<url>/manifest.json,
-        /// <url>/<file>) or a local folder. Default: $BELAY_MODEL_URL.
+        /// <url>/<file>) or a local folder. Default: $BELAY_MODEL_URL, else
+        /// where the release pinned in this build is published (only when
+        /// --sha256 is not given).
         /// $BELAY_MODEL_TOKEN authenticates to a private registry (GitLab: a
         /// token with read_package_registry, sent as PRIVATE-TOKEN).
         #[arg(long, value_name = "URL|DIR")]
@@ -323,8 +325,10 @@ pub async fn run_model(cmd: ModelCmd) -> ExitCode {
             ExitCode::SUCCESS
         }
         ModelCmd::Pull { name, from, sha256, dir } => {
-            use belay_router::model_store::{expected_manifest, pull, Source};
-            let from = from.or_else(|| std::env::var("BELAY_MODEL_URL").ok().filter(|v| !v.is_empty()));
+            use belay_router::model_store::{expected_manifest, pinned_url, pull, Source};
+            let from = from
+                .or_else(|| std::env::var("BELAY_MODEL_URL").ok().filter(|v| !v.is_empty()))
+                .or_else(|| sha256.is_none().then(|| pinned_url(&name)).flatten().map(String::from));
             let Some(from) = from else {
                 eprintln!("belay model pull: no source: pass --from <https URL or folder> (or set BELAY_MODEL_URL)");
                 return ExitCode::FAILURE;
