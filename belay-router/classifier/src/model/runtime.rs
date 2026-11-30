@@ -315,18 +315,26 @@ fn hex(b: &[u8]) -> String {
 const ORT_LIBS: [&str; 3] = ["onnxruntime.dll", "libonnxruntime.so", "libonnxruntime.dylib"];
 
 /// The ONNX Runtime library to load for a model in `model_dir`: one next to
-/// the model, else `ORT_DYLIB_PATH`, else one next to the executable (where a
-/// Windows install keeps its DLLs).
-fn find_ort_lib(model_dir: &Path, env_path: Option<PathBuf>, exe_dir: Option<&Path>) -> Option<PathBuf> {
+/// the model, else `ORT_DYLIB_PATH`, else one the install bundled: in each of
+/// [`crate::install_dirs`], the folder itself (a Windows install's program
+/// folder) and then its `models/belay-1` (where the installers put the runtime
+/// with the bundled model, so a pulled model can use it too).
+fn find_ort_lib(model_dir: &Path, env_path: Option<PathBuf>, install_dirs: &[PathBuf]) -> Option<PathBuf> {
     let in_dir = |d: &Path| ORT_LIBS.iter().map(|n| d.join(n)).find(|p| p.exists());
-    in_dir(model_dir).or(env_path.filter(|p| !p.as_os_str().is_empty())).or_else(|| exe_dir.and_then(in_dir))
+    in_dir(model_dir).or(env_path.filter(|p| !p.as_os_str().is_empty())).or_else(|| {
+        install_dirs.iter().find_map(|d| in_dir(d).or_else(|| in_dir(&d.join("models").join("belay-1"))))
+    })
+}
+
+/// [`crate::install_dirs`] for the running program.
+fn this_install_dirs() -> Vec<PathBuf> {
+    std::env::current_exe().map(|exe| crate::install_dirs(&exe)).unwrap_or_default()
 }
 
 /// Whether a model in `model_dir` would find an ONNX Runtime library (see
 /// [`ModelClassifier::load`]); for diagnostics such as `belay model path`.
 pub fn onnx_runtime_available(model_dir: &Path) -> bool {
-    let exe = std::env::current_exe().ok();
-    find_ort_lib(model_dir, std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from), exe.as_deref().and_then(Path::parent)).is_some()
+    find_ort_lib(model_dir, std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from), &this_install_dirs()).is_some()
 }
 
 /// The process-wide ONNX Runtime environment. Only a successful load is kept:
@@ -336,8 +344,7 @@ fn ort_env(model_dir: &Path) -> Result<&'static ort::environment::Environment, C
     if let Some(env) = ENV.get() {
         return Ok(env);
     }
-    let exe = std::env::current_exe().ok();
-    let lib = find_ort_lib(model_dir, std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from), exe.as_deref().and_then(Path::parent))
+    let lib = find_ort_lib(model_dir, std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from), &this_install_dirs())
         .ok_or_else(|| unavailable("no ONNX Runtime library: put onnxruntime next to the model or belay, or set ORT_DYLIB_PATH"))?;
     let env = ort::init_from(&lib)
         .map_err(|e| unavailable(format!("loading {}: {e}", lib.display())))?
@@ -662,13 +669,32 @@ mod tests {
         std::fs::create_dir_all(&model).unwrap();
         std::fs::create_dir_all(&exe).unwrap();
         let env = Some(root.join("elsewhere/onnxruntime.dll"));
-        assert_eq!(find_ort_lib(&model, None, Some(&exe)), None);
+        let dirs = vec![exe.clone()];
+        assert_eq!(find_ort_lib(&model, None, &dirs), None);
         std::fs::write(exe.join("onnxruntime.dll"), b"").unwrap();
-        assert_eq!(find_ort_lib(&model, None, Some(&exe)), Some(exe.join("onnxruntime.dll")));
-        assert_eq!(find_ort_lib(&model, env.clone(), Some(&exe)), env, "ORT_DYLIB_PATH beats the executable's folder");
-        assert_eq!(find_ort_lib(&model, Some(Default::default()), Some(&exe)), Some(exe.join("onnxruntime.dll")), "an empty ORT_DYLIB_PATH is unset");
+        assert_eq!(find_ort_lib(&model, None, &dirs), Some(exe.join("onnxruntime.dll")));
+        assert_eq!(find_ort_lib(&model, env.clone(), &dirs), env, "ORT_DYLIB_PATH beats the executable's folder");
+        assert_eq!(find_ort_lib(&model, Some(Default::default()), &dirs), Some(exe.join("onnxruntime.dll")), "an empty ORT_DYLIB_PATH is unset");
         std::fs::write(model.join("onnxruntime.dll"), b"").unwrap();
-        assert_eq!(find_ort_lib(&model, env, Some(&exe)), Some(model.join("onnxruntime.dll")), "the model's own runtime wins");
+        assert_eq!(find_ort_lib(&model, env, &dirs), Some(model.join("onnxruntime.dll")), "the model's own runtime wins");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pulled model (no runtime of its own) uses the runtime the installer
+    /// bundled with its model: on Linux in /usr/lib/Belay/models/belay-1, on
+    /// macOS in Contents/Resources/models/belay-1.
+    #[test]
+    fn a_pulled_model_uses_the_runtime_bundled_with_the_install() {
+        let root = std::env::temp_dir().join(format!("belay-ort-bundled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pulled = root.join("data/models/belay-1");
+        let bundled = root.join("usr/lib/Belay/models/belay-1");
+        std::fs::create_dir_all(&pulled).unwrap();
+        std::fs::create_dir_all(&bundled).unwrap();
+        let dirs = crate::install_dirs(&root.join("usr/bin/belay-router"));
+        assert_eq!(find_ort_lib(&pulled, None, &dirs), None);
+        std::fs::write(bundled.join("libonnxruntime.so"), b"").unwrap();
+        assert_eq!(find_ort_lib(&pulled, None, &dirs), Some(bundled.join("libonnxruntime.so")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -293,17 +293,18 @@ global git `user.name` / `user.email`, or from `BELAY_IDENTITY_NAMES`,
 `BELAY_IDENTITY=off` turns this off.
 
 **belay-1 (preview)** is published on its own, under Apache-2.0, in
-[SECBLOK/belay_model](https://github.com/SECBLOK/belay_model). The Windows
-installer includes it. Elsewhere, with the router installed, this downloads it
-from there, checks it against the hash pinned in the router and installs it:
+[SECBLOK/belay_model](https://github.com/SECBLOK/belay_model). The Windows,
+Linux and Apple Silicon macOS installers include it. Elsewhere, with the
+router installed, this downloads it from there, checks it against the hash
+pinned in the router and installs it:
 
 ```bash
 belay model pull
 ```
 
-The model needs ONNX Runtime: the Windows installer ships it, and on other
-systems the router looks next to the model, next to `belay`, or at
-`ORT_DYLIB_PATH`.
+The model needs ONNX Runtime, which those installers include too. Otherwise
+the router looks for it next to the model, at `ORT_DYLIB_PATH`, or with the
+installed program.
 
 Without it the router runs the rule-based classifier only; its startup line
 names the classifier in use.
@@ -313,9 +314,16 @@ names the classifier in use.
 The router is a separate program, `belay-router`. Its source is in the
 [`belay-router/`](belay-router/) folder of this repository, as its own Cargo
 workspace (`cargo build --release --manifest-path belay-router/Cargo.toml`).
-From the next release, the Windows installer (`belay-setup-x64.exe`) includes
-the router, belay-1 and ONNX Runtime with DirectML. The Linux and macOS
-downloads do not include the router yet.
+From the next release, the desktop installers include the router:
+
+| Installer | Router | belay-1 and ONNX Runtime |
+|---|---|---|
+| Windows (`belay-setup-x64.exe`) | yes | yes, ONNX Runtime with DirectML (any DirectX 12 GPU, else the CPU) |
+| Linux (`.deb`, `.AppImage`, x64) | yes | yes, CPU |
+| macOS, Apple Silicon (`belay-aarch64.dmg`) | yes | yes, CPU (macOS 14 or later) |
+| macOS, Intel (`belay-x64.dmg`) | yes | no: ONNX Runtime 1.24.4 has no Intel macOS build, so the router runs its rules only |
+
+The plain `belay-<target>` downloads are the `belay` program alone.
 Where it is installed next to `belay`, `belay router ...` and
 `belay model ...` run it with the same arguments. Where it is not, those
 commands say so and exit with code 3, and the desktop app hides its routing

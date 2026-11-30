@@ -120,29 +120,37 @@ file retains its upstream copyright/license header and per-rule `meta`
   `1c5fd42b1895` (branch `main`). (Upstream repo archived
   2025-05; frozen.)
 
-## Bundled with the Windows installer: the Belay Router's model and runtime
+## Bundled with the desktop installers: the Belay Router's model and runtime
 
-The Windows installer includes the Belay Router (`belay-router.exe`, built from
-`belay-router/` in this repository) and two third-party components it runs.
-Both are copied unmodified, and their licence files go into the installed
-`LICENSES` folder.
+The desktop installers include the Belay Router (`belay-router`, built from
+`belay-router/` in this repository). The Windows, Linux and Apple Silicon
+macOS installers also include two third-party components it runs; the Intel
+macOS installer has the router only. Both components are copied unmodified,
+and their licence files go into the installed `LICENSES` folder.
 
 ### belay-1 0.2.0-rc1 — https://github.com/SECBLOK/belay_model (Apache-2.0)
 
-The on-device classifier the router runs, installed in `models\belay-1`. It is a
-fine-tuned derivative of ModernBERT-base (Apache-2.0), trained in part on
+The on-device classifier the router runs, installed in `models/belay-1`. It is
+a fine-tuned derivative of ModernBERT-base (Apache-2.0), trained in part on
 NVIDIA Nemotron-PII (CC BY 4.0) and Gretel's synthetic_pii_finance_multilingual
-(Apache-2.0). The installer carries its `LICENSE` and `NOTICE` as
+(Apache-2.0). The installers carry its `LICENSE` and `NOTICE` as
 `LICENSES/belay-1-LICENSE.txt` and `LICENSES/belay-1-NOTICE.txt`. The router
 checks every file against the bundle's `manifest.json`, whose SHA-256 is pinned
 in `belay-router/router/src/model_store.rs`.
 
-### ONNX Runtime 1.24.4, DirectML build — https://github.com/microsoft/onnxruntime (MIT)
+### ONNX Runtime 1.24.4 — https://onnxruntime.ai (MIT)
 
-`onnxruntime.dll`, `onnxruntime_providers_shared.dll` and `DirectML.dll`, taken
-from the pinned `onnxruntime-directml` 1.24.4 wheel on PyPI
-(`scripts/fetch-onnxruntime-directml.py` checks its SHA-256). Copyright
-Microsoft Corporation. The installer carries the wheel's `LICENSE` and
-`ThirdPartyNotices.txt` as `LICENSES/onnxruntime-LICENSE.txt` and
-`LICENSES/onnxruntime-ThirdPartyNotices.txt`. `DirectML.dll` is Microsoft's
-DirectML runtime, which Microsoft ships inside that ONNX Runtime build.
+The runtime library, taken from the pinned ONNX Runtime 1.24.4 wheels on PyPI
+(`scripts/fetch-onnxruntime.py` checks each wheel's SHA-256). Copyright
+Microsoft Corporation.
+
+- Windows: `onnxruntime.dll`, `onnxruntime_providers_shared.dll` and
+  `DirectML.dll` from `onnxruntime-directml`. `DirectML.dll` is Microsoft's
+  DirectML runtime, which Microsoft ships inside that build.
+- Linux x64: `libonnxruntime.so` and `libonnxruntime_providers_shared.so` from
+  `onnxruntime`.
+- macOS (Apple Silicon): `libonnxruntime.dylib` from `onnxruntime`.
+
+The installers carry the wheel's `LICENSE` and `ThirdPartyNotices.txt` as
+`LICENSES/onnxruntime-LICENSE.txt` and
+`LICENSES/onnxruntime-ThirdPartyNotices.txt`.
