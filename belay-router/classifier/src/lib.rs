@@ -33,6 +33,39 @@ pub use rules::RuleClassifier;
 #[cfg(feature = "classifier-onnx")]
 pub use model::{onnx_runtime_available, ModelClassifier};
 
+/// The folders a Belay install may keep its bundled files in (belay-1 under
+/// `models/belay-1`, and the ONNX Runtime library), for the program at `exe`,
+/// in the order they are searched:
+/// - the program's own folder (the Windows installer);
+/// - `../lib/Belay` (the Linux .deb and AppImage put bundled files in
+///   `/usr/lib/Belay`, next to `/usr/bin`);
+/// - `../Resources` (a macOS app bundle, next to `Contents/MacOS`).
+///
+/// Folders that do not exist are listed too; callers check for the files.
+pub fn install_dirs(exe: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Some(dir) = exe.parent() else { return Vec::new() };
+    let mut out = vec![dir.to_path_buf()];
+    if let Some(up) = dir.parent() {
+        out.push(up.join("lib").join("Belay"));
+        out.push(up.join("Resources"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod install_dir_tests {
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn install_dirs_cover_windows_linux_and_macos_layouts() {
+        let dirs = super::install_dirs(Path::new("/usr/bin/belay-router"));
+        let usr = Path::new("/usr");
+        assert_eq!(dirs, vec![PathBuf::from("/usr/bin"), usr.join("lib").join("Belay"), usr.join("Resources")]);
+        let app = super::install_dirs(Path::new("/Applications/Belay.app/Contents/MacOS/belay-router"));
+        assert!(app.contains(&Path::new("/Applications/Belay.app/Contents").join("Resources")));
+    }
+}
+
 /// Where the content came from. Feeds the model's `[KIND]` context prefix and
 /// lets evaluation slice metrics by source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

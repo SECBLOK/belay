@@ -253,22 +253,22 @@ fn installed_model(roots: &[PathBuf]) -> Option<PathBuf> {
     roots.iter().map(|r| r.join("belay-1")).find(|d| d.join("manifest.json").is_file())
 }
 
-/// The `models` folder next to this executable, where the desktop installer
-/// puts belay-1 (with its ONNX Runtime DLLs). Read-only as far as Belay is
-/// concerned: it is searched by `router serve`, never written by `model pull`.
-fn bundled_models_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("models")))
-        .unwrap_or_else(|| PathBuf::from("models"))
+/// The `models` folders where a desktop installer puts belay-1 (with its ONNX
+/// Runtime library), one per [`belay_classifier::install_dirs`]: next to this
+/// executable on Windows, /usr/lib/Belay on Linux, Contents/Resources on
+/// macOS. Read-only as far as Belay is concerned: they are searched by
+/// `router serve`, never written by `model pull`.
+fn bundled_models_dirs() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("belay-router"));
+    belay_classifier::install_dirs(&exe).into_iter().map(|d| d.join("models")).collect()
 }
 
 /// The models `router serve` tries by default, in order: one in the models
-/// folders (a pulled model), then the one the installer bundled next to the
-/// executable. The first that loads is used.
-fn model_candidates(roots: &[PathBuf], bundled: &std::path::Path) -> Vec<PathBuf> {
+/// folders (a pulled model), then one the installer bundled. The first that
+/// loads is used.
+fn model_candidates(roots: &[PathBuf], bundled: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = installed_model(roots).into_iter().collect();
-    if let Some(b) = installed_model(&[bundled.to_path_buf()]) {
+    if let Some(b) = installed_model(bundled) {
         if !out.contains(&b) {
             out.push(b);
         }
@@ -314,12 +314,11 @@ pub async fn run_model(cmd: ModelCmd) -> ExitCode {
                     println!("{}  belay-1 not installed", r.display());
                 }
             }
-            let b = bundled_models_dir();
-            if b.join("belay-1").join("manifest.json").is_file() {
+            if let Some(b) = installed_model(&bundled_models_dirs()) {
                 println!(
                     "{}  belay-1 bundled with this install (used when none of the above loads){}",
-                    b.display(),
-                    runtime_note(&b.join("belay-1"))
+                    b.parent().unwrap_or(&b).display(),
+                    runtime_note(&b)
                 );
             }
             ExitCode::SUCCESS
@@ -512,7 +511,7 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
             });
             let model = model.or_else(|| std::env::var_os("BELAY_MODEL_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
             let installed = match model_roots() {
-                Ok(roots) => model_candidates(&roots, &bundled_models_dir()),
+                Ok(roots) => model_candidates(&roots, &bundled_models_dirs()),
                 Err(e) => {
                     eprintln!("belay router: {e}");
                     return ExitCode::FAILURE;
@@ -841,22 +840,27 @@ mod tests {
     fn the_bundled_model_is_the_last_resort_and_never_a_pull_target() {
         let t = tempfile::tempdir().unwrap();
         let roots = vec![t.path().join("data/models"), t.path().join("user/models")];
-        let bundled = t.path().join("install/models");
+        // A Linux layout: the program in usr/bin, the bundled files in usr/lib/Belay.
+        let bundled: Vec<_> = belay_classifier::install_dirs(&t.path().join("usr/bin/belay-router"))
+            .into_iter()
+            .map(|d| d.join("models"))
+            .collect();
         let seed = |d: &std::path::Path| {
             std::fs::create_dir_all(d.join("belay-1")).unwrap();
             std::fs::write(d.join("belay-1/manifest.json"), "{}").unwrap();
         };
         assert!(super::model_candidates(&roots, &bundled).is_empty());
-        seed(&bundled);
-        assert_eq!(super::model_candidates(&roots, &bundled), vec![bundled.join("belay-1")]);
+        seed(&bundled[1]);
+        assert_eq!(super::model_candidates(&roots, &bundled), vec![bundled[1].join("belay-1")]);
         seed(&roots[1]);
         assert_eq!(
             super::model_candidates(&roots, &bundled),
-            vec![roots[1].join("belay-1"), bundled.join("belay-1")],
+            vec![roots[1].join("belay-1"), bundled[1].join("belay-1")],
             "a pulled model is tried first, the bundled one next"
         );
-        assert!(!super::model_roots_from(None).unwrap().iter().any(|r| r.ends_with("models") && r.parent() == super::bundled_models_dir().parent()),
-            "the install folder is never a pull target");
+        let this_install = super::bundled_models_dirs();
+        assert!(!super::model_roots_from(None).unwrap().iter().any(|r| this_install.contains(r)),
+            "the install folders are never a pull target");
     }
 
     /// The installed default with a file that fails its manifest check: the
