@@ -378,6 +378,51 @@ To get the status line shown above, add this to `~/.claude/settings.json`:
 "statusLine": { "type": "command", "command": "belay router status-line" }
 ```
 
+### Claude Code in the Claude desktop app
+
+The desktop app's Code tab keeps its own API address, so the setting above
+does not reach it. For those sessions Belay registers three Claude Code hooks
+instead. Each one posts to the router on this machine before the model sees
+anything:
+
+```bash
+belay router install --agent claude-code --hooks
+```
+
+| Hook | What the router does |
+|---|---|
+| `PostToolUse` | Classifies every string and image in a tool's result (a file read, command output, a search, an MCP tool). Sensitive values are replaced by the session's placeholders, an image with sensitive text by the text read from it, and a result that blocks by a notice. |
+| `PreToolUse` | Puts the real values back where the agent used a placeholder in a tool's input, under the same restore policy as routed traffic. It does not approve the call: your permission rules still decide. |
+| `UserPromptSubmit` | Blocks a prompt with sensitive content. Claude Code does not let a hook rewrite a prompt, so a prompt cannot be redacted. |
+
+This writes the hooks to `~/.claude/settings.json` (backed up once, your other
+hooks untouched) and, on Windows, turns on autostart as `install` does. Every
+Claude Code session on the account then runs them, in the desktop app's Code
+tab and in a terminal. `belay router status` says whether all three are
+registered, `belay router watch` shows their decisions (endpoint
+`/belay/hook`), and `belay router uninstall --agent claude-code --hooks`
+removes them. A terminal session that has both the router address and the
+hooks is inspected at both points, with the same placeholders.
+
+The hooks are registered with `"onFailure": "block"`, so while the router is
+stopped, prompts are not sent and tools do not run. All three hooks are needed
+for that: with the router down, a `PostToolUse` hook on its own does not hold
+a tool's result back, and it is the `PreToolUse` hook that stops the call
+before it runs. This needs Claude Code 2.1.295 or later (tested with 2.1.333).
+
+What hooks do not cover, compared with routed traffic:
+
+- A prompt is blocked, not redacted. A prompt whose only findings are your own
+  identity values (your name, paths on this machine) is sent as typed.
+- Images pasted or attached to a prompt are not given to hooks, so they are
+  not inspected. An image the agent opens with a tool is.
+- Content Claude Code adds without a tool call, such as `CLAUDE.md` and memory
+  files, is not seen.
+- A value put back into a tool's input is written to the session's local
+  transcript.
+- The desktop app's Chat tab does not run Claude Code hooks and is not
+  covered. Cowork has not been tested.
+
 ### Codex
 
 ```bash
@@ -417,6 +462,7 @@ model API.
 | `belay router autostart resume` | Run the logon entry now, if autostart is on. The desktop app runs this when it opens. |
 | `belay router watch` | Each decision as it happens: decision, mode, labels, where in the request, cached blocks and time (`--last N`, default 10; `--no-follow`; `--brief`). Read from the audit log; no content is shown. |
 | `belay router uninstall --agent claude-code\|codex` | Undo `install` (only what Belay set). Autostart stays on, since another agent may still use the router; `autostart disable` turns it off. |
+| `belay router install --agent claude-code --hooks` | Register the three hooks for sessions the router address does not reach (the Claude desktop app's Code tab). `uninstall --agent claude-code --hooks` removes them and nothing else. |
 
 ### Modes and options
 
@@ -498,9 +544,11 @@ and never the raw content or credentials.
 >
 > Claude Code sessions inside the Claude desktop app are not routed: the app
 > sets its own `ANTHROPIC_BASE_URL` for them, which wins over
-> `~/.claude/settings.json`. Claude Code started from a terminal is routed,
-> and Belay's hook gate still covers desktop-app sessions. The desktop app's
-> chat is not routed either.
+> `~/.claude/settings.json`. Claude Code started from a terminal is routed.
+> `belay router install --agent claude-code --hooks` covers the desktop app's
+> Code tab with hooks instead, within the limits listed in that section, and
+> Belay's hook gate covers those sessions either way. The desktop app's chat
+> is neither routed nor covered by hooks.
 >
 > Autostart is Windows-only. Classification adds time to each request, most
 > on the first requests of a fresh session; repeated blocks are then answered
