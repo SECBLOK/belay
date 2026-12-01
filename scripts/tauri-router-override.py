@@ -4,6 +4,7 @@ Run from desktop/src-tauri after the router, belay-1 and ONNX Runtime are
 staged in models-staging/ (see .github/workflows/release-desktop.yml):
 
     models-staging/belay-1/*    -> models/belay-1/*  (model + runtime library)
+    models-staging/belay-ocr/*  -> models/belay-ocr/*  (OCR models)
     models-staging/licenses/*   -> LICENSES/*
     --resource SRC=DST          -> any other resource (e.g. the Windows
                                    router program and DirectML.dll)
@@ -41,7 +42,7 @@ def main() -> int:
             return 1
         res[src] = dst
     stage = Path("models-staging")
-    for sub, dst in (("belay-1", "models/belay-1"), ("licenses", "LICENSES")):
+    for sub, dst in (("belay-1", "models/belay-1"), ("belay-ocr", "models/belay-ocr"), ("licenses", "LICENSES")):
         d = stage / sub
         if d.is_dir():
             for f in sorted(d.iterdir()):
