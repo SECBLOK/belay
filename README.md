@@ -337,7 +337,8 @@ desktop installer without the router. Without `-NoRouter` it also builds
 the router from `belay-router/` (or `-RouterDir`) and bundles it, and belay-1 if it finds the model and ONNX Runtime files (in
 `$env:BELAY_MODELS_DIR\belay-1` or `%ProgramData%\Belay\models\belay-1` by
 default); `-AllowNoModel` lets the build go ahead without them, giving a
-rules-only router. When you upgrade an install built this way, the Belay
+rules-only router. With belay-1 it also bundles the OCR models when a
+`belay-ocr` folder sits next to the model folder (or `-OcrDir` names one). When you upgrade an install built this way, the Belay
 service restarts on its own, and if autostart is on the router comes back
 when the desktop app opens.
 

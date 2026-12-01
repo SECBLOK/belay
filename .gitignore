@@ -30,6 +30,9 @@ belay-router/target/
 # Tauri sidecar binaries (built from `cargo build --release --bin belay`, regenerated)
 desktop/src-tauri/binaries/
 
+# The router, model and runtime staged for an installer build (may hold a private model)
+desktop/src-tauri/models-staging/
+
 # Cloudflare wrangler local cache (R2 uploads for the installer)
 .wrangler/
 
