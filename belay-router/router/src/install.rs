@@ -8,6 +8,9 @@
 //! * Claude Code: `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json` (the
 //!   settings `env` block, not a shell export, so background agents see it),
 //!   plus a `BELAY_ROUTER_URL` marker so uninstall only removes what we set.
+//! * Claude Code hooks (`--hooks`): three `"type": "http"` hooks in the same file that post to
+//!   the router's hook endpoint ([`crate::hook`]), for sessions `ANTHROPIC_BASE_URL` does not
+//!   reach (the Claude desktop app's Code tab). Independent of the base URL setting.
 //! * Codex: `model_provider = "belay"` and `[model_providers.belay]` in
 //!   `~/.codex/config.toml` (user level: project-local config cannot override
 //!   provider settings). The previous `model_provider`, if any, is kept in
@@ -75,6 +78,10 @@ pub fn anthropic_base_url(port: u16) -> String {
 
 pub fn codex_base_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/codex")
+}
+
+pub fn hook_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}{}", crate::hook::PATH)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -208,6 +215,157 @@ pub fn claude_code_routing(settings: &Path) -> Result<Routing, String> {
         Some(cur) => Routing { routed: false, base_url: None, other_base_url: Some(cur) },
         None => Routing::default(),
     })
+}
+
+// ─── Claude Code hooks ───────────────────────────────────────────────────────
+
+/// The hook events Belay registers, with the seconds each may take. `PostToolUse` reads images
+/// with OCR, so it gets longer.
+const HOOK_EVENTS: &[(&str, u64)] = &[("UserPromptSubmit", 30), ("PreToolUse", 30), ("PostToolUse", 120)];
+
+/// Whether a hook entry is one Belay registered: an HTTP hook posting to a router's hook
+/// endpoint on this machine (any port, so a re-install on another port replaces it).
+fn is_belay_hook(h: &Value) -> bool {
+    h.get("type").and_then(Value::as_str) == Some("http")
+        && h.get("url").and_then(Value::as_str).is_some_and(|u| u.starts_with("http://127.0.0.1:") && u.ends_with(crate::hook::PATH))
+}
+
+fn belay_hook_group(event: &str, url: &str, timeout: u64) -> Value {
+    // `onFailure: block`: with the router stopped the prompt or the tool call is stopped, not
+    // sent on uninspected. `PostToolUse` cannot hold a result back that way, `PreToolUse` can.
+    let hook = json!({"type": "http", "url": url, "timeout": timeout, "onFailure": "block"});
+    if event == "UserPromptSubmit" {
+        json!({"hooks": [hook]})
+    } else {
+        json!({"matcher": "*", "hooks": [hook]})
+    }
+}
+
+/// Remove Belay's hooks from one event's list. Other hooks in the same group are kept.
+fn remove_belay_hooks(groups: &mut Vec<Value>) -> bool {
+    let mut changed = false;
+    for g in groups.iter_mut() {
+        if let Some(hooks) = g.get_mut("hooks").and_then(Value::as_array_mut) {
+            let before = hooks.len();
+            hooks.retain(|h| !is_belay_hook(h));
+            changed |= hooks.len() != before;
+        }
+    }
+    let before = groups.len();
+    groups.retain(|g| g.get("hooks").and_then(Value::as_array).is_none_or(|h| !h.is_empty()));
+    changed || groups.len() != before
+}
+
+/// Register the three hooks in `settings`. Replaces Belay's own earlier hooks (another port),
+/// and leaves every other hook alone.
+pub fn install_claude_code_hooks(settings: &Path, url: &str) -> Result<Report, String> {
+    let mut data = load_json_object(settings)?;
+    let mut report = Report { path: settings.to_path_buf(), ..Report::default() };
+    if claude_code_hooks_in(&data).registered(url) {
+        report.notes.push("hooks already registered".into());
+        return Ok(report);
+    }
+    let hooks = data.as_object_mut().expect("object").entry("hooks").or_insert_with(|| json!({}));
+    let Some(hooks) = hooks.as_object_mut() else {
+        return Err(format!("{}: `hooks` is not an object; refusing to modify it", settings.display()));
+    };
+    for (event, timeout) in HOOK_EVENTS {
+        let groups = hooks.entry(*event).or_insert_with(|| json!([]));
+        let Some(groups) = groups.as_array_mut() else {
+            return Err(format!("{}: `hooks.{event}` is not a list; refusing to modify it", settings.display()));
+        };
+        remove_belay_hooks(groups);
+        groups.push(belay_hook_group(event, url, *timeout));
+    }
+    report.backup = backup_once(settings)?;
+    let text = serde_json::to_string_pretty(&data).expect("serializes") + "\n";
+    atomic_write(settings, text.as_bytes())?;
+    report.changed = true;
+    report.notes.push(format!("UserPromptSubmit, PreToolUse and PostToolUse hooks post to {url}"));
+    report.notes.push(
+        "Every Claude Code session on this account runs them, in a terminal and in the desktop app's Code tab. \
+         While the router is stopped, prompts are not sent and tools do not run."
+            .into(),
+    );
+    Ok(report)
+}
+
+pub fn uninstall_claude_code_hooks(settings: &Path) -> Result<Report, String> {
+    let mut report = Report { path: settings.to_path_buf(), ..Report::default() };
+    if !settings.exists() {
+        report.notes.push("no settings file; nothing to do".into());
+        return Ok(report);
+    }
+    let mut data = load_json_object(settings)?;
+    let mut changed = false;
+    if let Some(hooks) = data.get_mut("hooks").and_then(Value::as_object_mut) {
+        for (event, _) in HOOK_EVENTS {
+            if let Some(groups) = hooks.get_mut(*event).and_then(Value::as_array_mut) {
+                changed |= remove_belay_hooks(groups);
+                if groups.is_empty() {
+                    hooks.remove(*event);
+                }
+            }
+        }
+        if changed && hooks.is_empty() {
+            data.as_object_mut().expect("object").remove("hooks");
+        }
+    }
+    if !changed {
+        report.notes.push("hooks not registered".into());
+        return Ok(report);
+    }
+    let text = serde_json::to_string_pretty(&data).expect("serializes") + "\n";
+    atomic_write(settings, text.as_bytes())?;
+    report.changed = true;
+    Ok(report)
+}
+
+/// Which of Belay's hooks a settings file registers (`belay router status`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hooks {
+    /// The address the hooks post to, when any is registered.
+    pub url: Option<String>,
+    /// Events Belay registers that have no Belay hook. Empty with `url` set: all three are there.
+    pub missing: Vec<String>,
+}
+
+impl Hooks {
+    /// All three hooks are registered (and post to `url`, when given one to compare with).
+    fn registered(&self, url: &str) -> bool {
+        self.missing.is_empty() && self.url.as_deref() == Some(url)
+    }
+
+    /// All three hooks are registered.
+    pub fn complete(&self) -> bool {
+        self.url.is_some() && self.missing.is_empty()
+    }
+}
+
+fn claude_code_hooks_in(data: &Value) -> Hooks {
+    let mut out = Hooks::default();
+    for (event, _) in HOOK_EVENTS {
+        let found = data
+            .pointer(&format!("/hooks/{event}"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.get("hooks").and_then(Value::as_array))
+            .flatten()
+            .find(|h| is_belay_hook(h))
+            .and_then(|h| h.get("url").and_then(Value::as_str));
+        match found {
+            Some(u) => out.url = Some(u.to_string()),
+            None => out.missing.push(event.to_string()),
+        }
+    }
+    out
+}
+
+/// Read-only: which of Belay's hooks `settings` registers. A missing file registers none; a
+/// file that is not a JSON object is an error.
+pub fn claude_code_hooks(settings: &Path) -> Result<Hooks, String> {
+    Ok(claude_code_hooks_in(&load_json_object(settings)?))
 }
 
 // ─── Codex ───────────────────────────────────────────────────────────────────
@@ -442,6 +600,76 @@ mod tests {
 
         fs::write(&p, "model_provider = \"azure\"\n").unwrap();
         assert!(install_codex(&p, "http://127.0.0.1:8788/codex", false).is_err());
+    }
+
+    #[test]
+    fn hooks_round_trip_next_to_other_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        let gate = json!({"matcher": "*", "hooks": [{"type": "command", "command": "belay hook pretooluse"}]});
+        let original = json!({"env": {"FOO": "1"}, "hooks": {"PreToolUse": [gate], "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}});
+        fs::write(&p, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+        assert_eq!(claude_code_hooks(&p).unwrap().url, None);
+
+        let url = hook_url(8788);
+        assert_eq!(url, "http://127.0.0.1:8788/belay/hook");
+        let r = install_claude_code_hooks(&p, &url).unwrap();
+        assert!(r.changed);
+        assert!(r.backup.is_some());
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["PreToolUse"][0], gate, "other hooks stay, and stay first");
+        let ours = &v["hooks"]["PreToolUse"][1];
+        assert_eq!(ours["matcher"], "*");
+        assert_eq!(ours["hooks"][0], json!({"type": "http", "url": url, "timeout": 30, "onFailure": "block"}));
+        assert_eq!(v["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 120);
+        assert!(v["hooks"]["UserPromptSubmit"][0].get("matcher").is_none());
+        assert_eq!(v["hooks"]["Stop"], original["hooks"]["Stop"]);
+        assert_eq!(v["env"], original["env"]);
+        let state = claude_code_hooks(&p).unwrap();
+        assert!(state.complete());
+        assert_eq!(state.url.as_deref(), Some(url.as_str()));
+
+        // Idempotent, and another port replaces instead of adding.
+        assert!(!install_claude_code_hooks(&p, &url).unwrap().changed);
+        assert!(install_claude_code_hooks(&p, &hook_url(8790)).unwrap().changed);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        assert_eq!(v["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(claude_code_hooks(&p).unwrap().url.as_deref(), Some("http://127.0.0.1:8790/belay/hook"));
+
+        assert!(uninstall_claude_code_hooks(&p).unwrap().changed);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v, original, "uninstall leaves exactly what was there before");
+        assert!(!uninstall_claude_code_hooks(&p).unwrap().changed);
+    }
+
+    #[test]
+    fn hooks_install_into_nothing_and_report_a_partial_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        install_claude_code_hooks(&p, &hook_url(8788)).unwrap();
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 1);
+
+        // Someone removed one of the three: the set no longer fails closed, and status says so.
+        v["hooks"].as_object_mut().unwrap().remove("PreToolUse");
+        fs::write(&p, v.to_string()).unwrap();
+        let state = claude_code_hooks(&p).unwrap();
+        assert!(!state.complete());
+        assert_eq!(state.missing, vec!["PreToolUse".to_string()]);
+        // Install repairs it.
+        assert!(install_claude_code_hooks(&p, &hook_url(8788)).unwrap().changed);
+        assert!(claude_code_hooks(&p).unwrap().complete());
+
+        uninstall_claude_code_hooks(&p).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v, json!({}));
+
+        fs::write(&p, "not json").unwrap();
+        assert!(install_claude_code_hooks(&p, &hook_url(8788)).is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "not json");
+        fs::write(&p, r#"{"hooks": {"PreToolUse": "oops"}}"#).unwrap();
+        assert!(install_claude_code_hooks(&p, &hook_url(8788)).is_err());
     }
 
     #[test]

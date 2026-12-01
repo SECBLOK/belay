@@ -541,3 +541,64 @@ async fn non_json_body_fails_closed() {
     assert_eq!(r.headers()["x-should-retry"], "false");
     assert!(h.seen().is_empty());
 }
+
+/// Claude Code hooks (`"type": "http"`) for sessions whose model traffic does not pass through
+/// the router: the hook input is inspected and answered locally.
+#[tokio::test]
+async fn claude_code_hooks_are_answered_locally_with_the_sessions_placeholders() {
+    let h = start(Profile::Balanced).await;
+    let hook = |body: Value| {
+        h.http
+            .post(format!("{}/belay/hook", h.router))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&body).unwrap())
+            .send()
+    };
+    let placeholder = "⟦BELAY:SECRET.ACCESS_TOKEN:1⟧";
+
+    // A file the agent read: the model is shown a placeholder.
+    let read = json!({
+        "session_id": "sess-1", "hook_event_name": "PostToolUse", "tool_name": "Read",
+        "tool_input": {"file_path": "/w/deploy.cfg"},
+        "tool_response": {"type": "text", "file": {"filePath": "/w/deploy.cfg", "content": format!("GH_TOKEN={GH}"), "numLines": 1, "startLine": 1, "totalLines": 1}},
+    });
+    let r = hook(read).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let out: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+    assert_eq!(out["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"], format!("GH_TOKEN={placeholder}"));
+
+    // The agent uses the placeholder in a command: the command runs with the value.
+    let pre = json!({
+        "session_id": "sess-1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+        "tool_input": {"command": format!("deploy --token {placeholder}")},
+    });
+    let out: Value = serde_json::from_str(&hook(pre).await.unwrap().text().await.unwrap()).unwrap();
+    assert_eq!(out["hookSpecificOutput"]["updatedInput"]["command"], format!("deploy --token {GH}"));
+
+    // A prompt cannot be rewritten by a hook, so one with a secret is blocked.
+    let prompt = json!({"session_id": "sess-1", "hook_event_name": "UserPromptSubmit", "prompt": format!("my token is {GH}")});
+    let out: Value = serde_json::from_str(&hook(prompt).await.unwrap().text().await.unwrap()).unwrap();
+    assert_eq!(out["decision"], "block");
+    assert!(!out.to_string().contains(GH));
+
+    // The routed side of the same session uses the same placeholder for the same value.
+    let body = json!({"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": format!("token {GH}")}]});
+    h.post("/v1/messages", &body).send().await.unwrap().text().await.unwrap();
+    let seen = h.seen();
+    assert_eq!(seen.len(), 1, "hook calls never reach an upstream");
+    assert!(String::from_utf8_lossy(&seen[0].body).contains(placeholder));
+
+    // What cannot be read as hook input is an error, which a hook registered with
+    // `"onFailure": "block"` turns into a stop.
+    let r = h.http.post(format!("{}/belay/hook", h.router)).body("not json").send().await.unwrap();
+    assert_eq!(r.status(), 400);
+
+    let rows = h.audit.rows.lock().unwrap().clone();
+    let hooks: Vec<&Value> = rows.iter().filter(|r| r["endpoint"] == "/belay/hook").collect();
+    assert_eq!(hooks.len(), 3);
+    assert_eq!((&hooks[0]["hook"], &hooks[0]["hook_tool"], &hooks[0]["forwarded"]), (&json!("PostToolUse"), &json!("Read"), &json!("redacted")));
+    assert_eq!((&hooks[1]["hook"], &hooks[1]["forwarded"]), (&json!("PreToolUse"), &json!("restored")));
+    assert_eq!((&hooks[2]["hook"], &hooks[2]["forwarded"]), (&json!("UserPromptSubmit"), &json!("blocked")));
+    assert_eq!(hooks[0]["upstream"], "none");
+    assert!(!serde_json::to_string(&rows).unwrap().contains(GH), "the audit log never holds a value");
+}

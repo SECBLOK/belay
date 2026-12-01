@@ -140,6 +140,11 @@ impl Vault {
         self.by_placeholder.get(placeholder).map(|e| e.label.as_str())
     }
 
+    /// Whether `placeholder` stands for one of the owner's own identity values.
+    pub fn is_own_placeholder(&self, placeholder: &str) -> bool {
+        self.by_placeholder.get(placeholder).is_some_and(|e| e.own)
+    }
+
     fn automaton(&mut self, json: bool) -> Option<Arc<Automaton>> {
         let slot = if json { &mut self.ac_json } else { &mut self.ac };
         if slot.is_none() {

@@ -106,6 +106,12 @@ pub enum RouterCmd {
         /// Leave autostart alone and do not start the router.
         #[arg(long)]
         no_autostart: bool,
+        /// Claude Code only: instead of pointing its model traffic at the router, register hooks
+        /// that send every prompt and tool result to the router before the model sees it. For
+        /// sessions the router address does not reach (the Claude desktop app's Code tab).
+        /// A tool result is redacted like routed traffic; a prompt can only be blocked.
+        #[arg(long)]
+        hooks: bool,
     },
     /// Start the router at logon (Windows: a per-user entry that runs
     /// `belay router serve --background`), or stop doing so.
@@ -119,6 +125,9 @@ pub enum RouterCmd {
         agent: AgentArg,
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Claude Code only: remove the hooks `install --hooks` registered, and nothing else.
+        #[arg(long)]
+        hooks: bool,
     },
     /// Show the router's decisions as they happen: decision, labels, where in the request,
     /// cache hits and time. Read from the audit log; no content is shown or stored.
@@ -633,8 +642,13 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
                 }
             }
         }
-        RouterCmd::Install { agent, port, config, force, no_autostart } => {
+        RouterCmd::Install { agent, port, config, force, no_autostart, hooks } => {
             let result = match Agent::from(agent) {
+                Agent::ClaudeCode if hooks => config
+                    .map(Ok)
+                    .unwrap_or_else(install::claude_settings_path)
+                    .and_then(|p| install::install_claude_code_hooks(&p, &install::hook_url(port))),
+                Agent::Codex if hooks => Err("--hooks is for --agent claude-code".to_string()),
                 Agent::ClaudeCode => config
                     .map(Ok)
                     .unwrap_or_else(install::claude_settings_path)
@@ -658,10 +672,12 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
         }
         RouterCmd::Status { json } => {
             let claude = install::claude_settings_path().and_then(|p| install::claude_code_routing(&p));
+            let hooks = install::claude_settings_path().and_then(|p| install::claude_code_hooks(&p)).unwrap_or_default();
             let codex = install::codex_config_path().and_then(|p| install::codex_routed(&p));
             let autostart = matches!(crate::router_autostart::current(), Ok(Some(_)));
             let port = routed_port(claude.as_ref().ok());
-            let v = status_json(claude, codex, autostart, crate::router_autostart::listening(port));
+            let mut v = status_json(claude, codex, autostart, crate::router_autostart::listening(port));
+            v["claude_code"]["hooks"] = hooks_json(&hooks);
             if json {
                 println!("{v}");
             } else {
@@ -673,8 +689,13 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
             crate::router_view::run_status_line(&audit_paths());
             ExitCode::SUCCESS
         }
-        RouterCmd::Uninstall { agent, config } => {
+        RouterCmd::Uninstall { agent, config, hooks } => {
             let result = match Agent::from(agent) {
+                Agent::ClaudeCode if hooks => config
+                    .map(Ok)
+                    .unwrap_or_else(install::claude_settings_path)
+                    .and_then(|p| install::uninstall_claude_code_hooks(&p)),
+                Agent::Codex if hooks => Err("--hooks is for --agent claude-code".to_string()),
                 Agent::ClaudeCode => config
                     .map(Ok)
                     .unwrap_or_else(install::claude_settings_path)
@@ -700,6 +721,11 @@ fn routed_port(claude: Option<&install::Routing>) -> u16 {
         .and_then(|u| u.rsplit(':').next())
         .and_then(|p| p.trim_end_matches('/').parse().ok())
         .unwrap_or(belay_router::DEFAULT_PORT)
+}
+
+/// The `claude_code.hooks` part of `router status --json`.
+fn hooks_json(h: &install::Hooks) -> Value {
+    serde_json::json!({ "registered": h.complete(), "url": h.url, "missing": h.missing })
 }
 
 /// `router status --json`: one object the desktop app's routing switch reads.
@@ -744,6 +770,15 @@ fn print_status(v: &Value) {
         }
     };
     agent("claude code", &v["claude_code"]);
+    let hooks = &v["claude_code"]["hooks"];
+    match (hooks["url"].as_str(), hooks["registered"] == true) {
+        (Some(url), true) => println!("claude code hooks: registered ({url})"),
+        (Some(_), false) => println!(
+            "claude code hooks: incomplete, missing {} (run `belay router install --agent claude-code --hooks`)",
+            hooks["missing"].as_array().map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+        ),
+        (None, _) => println!("claude code hooks: not registered"),
+    }
     agent("codex", &v["codex"]);
     let autostart = match (v["autostart_supported"] == true, v["autostart"] == true) {
         (false, _) => "not supported on this platform",
