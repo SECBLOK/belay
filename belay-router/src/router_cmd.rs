@@ -276,6 +276,78 @@ fn model_candidates(roots: &[PathBuf], bundled: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// The folder name of the OCR models inside a models folder (next to `belay-1`).
+const OCR_DIR_NAME: &str = "belay-ocr";
+
+/// Whether `dir` holds the OCR models.
+#[cfg(feature = "model")]
+fn ocr_installed(dir: &std::path::Path) -> bool {
+    belay_classifier::PpOcr::installed(dir)
+}
+
+#[cfg(not(feature = "model"))]
+fn ocr_installed(_dir: &std::path::Path) -> bool {
+    false
+}
+
+/// The OCR folders `router serve` tries, in order: one in the models folders,
+/// then one the installer bundled (the same order as for belay-1).
+fn ocr_candidates(roots: &[PathBuf], bundled: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in roots.iter().chain(bundled).map(|r| r.join(OCR_DIR_NAME)) {
+        if ocr_installed(&d) && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "model")]
+fn load_ocr(dir: &std::path::Path) -> Result<Arc<dyn belay_classifier::Ocr>, String> {
+    use belay_classifier::Ocr;
+    let ocr = belay_classifier::PpOcr::load(dir).map_err(|e| format!("OCR models {}: {e}", dir.display()))?;
+    // Read a blank image once, so a runtime that loads but cannot run the models is found now.
+    ocr.read(BLANK_PNG).map_err(|e| format!("OCR models {}: {e}", dir.display()))?;
+    Ok(Arc::new(ocr))
+}
+
+#[cfg(not(feature = "model"))]
+fn load_ocr(dir: &std::path::Path) -> Result<Arc<dyn belay_classifier::Ocr>, String> {
+    Err(format!("OCR models {}: this belay-router build has no model support (build it with the `model` feature)", dir.display()))
+}
+
+/// A 64 x 64 white PNG, for the OCR engine's start-up check.
+#[cfg(feature = "model")]
+const BLANK_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x40,
+    0x00, 0x00, 0x00, 0x40, 0x08, 0x00, 0x00, 0x00, 0x00, 0x8f, 0x02, 0x2e, 0x02, 0x00, 0x00, 0x00, 0x29, 0x49, 0x44, 0x41,
+    0x54, 0x78, 0xda, 0xed, 0xcc, 0x41, 0x11, 0x00, 0x00, 0x0c, 0x02, 0x20, 0xfb, 0x97, 0xd6, 0x10, 0xfb, 0xed, 0x20, 0x00,
+    0xe9, 0x51, 0x04, 0x02, 0x81, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x81, 0x40, 0x20, 0x10, 0x7c, 0x0f, 0x06, 0xa7, 0x0b,
+    0xf0, 0xe2, 0xaa, 0xf0, 0x0c, 0x32, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// The OCR engine for `serve` and a few words for the startup message. An
+/// explicit folder ($BELAY_OCR_DIR) must load. Otherwise the candidates are
+/// tried in order; when none loads the router runs without OCR, which means it
+/// cannot inspect images and, when enforcing, does not send them.
+fn ocr_for_serve(explicit: Option<PathBuf>, candidates: Vec<PathBuf>) -> Result<(Option<Arc<dyn belay_classifier::Ocr>>, String), String> {
+    if let Some(dir) = explicit {
+        let ocr = load_ocr(&dir)?;
+        let desc = format!("OCR {}", ocr.engine_id());
+        return Ok((Some(ocr), desc));
+    }
+    for dir in &candidates {
+        match load_ocr(dir) {
+            Ok(ocr) => {
+                let desc = format!("OCR {}", ocr.engine_id());
+                return Ok((Some(ocr), desc));
+            }
+            Err(e) => eprintln!("belay router: WARNING: {e}"),
+        }
+    }
+    Ok((None, "no OCR: images are not inspected, so they are not sent".to_string()))
+}
+
 /// What `belay model path` adds after a folder that holds belay-1 but could not
 /// load it for want of an ONNX Runtime library.
 #[cfg(feature = "model")]
@@ -320,6 +392,13 @@ pub async fn run_model(cmd: ModelCmd) -> ExitCode {
                     b.parent().unwrap_or(&b).display(),
                     runtime_note(&b)
                 );
+            }
+            // The OCR models images are read with (folder `belay-ocr`, next to `belay-1`).
+            match ocr_candidates(&roots, &bundled_models_dirs()).first() {
+                Some(d) => println!("{}  OCR models (images are read and inspected)", d.display()),
+                None => println!(
+                    "no OCR models (a `{OCR_DIR_NAME}` folder in a models folder above, or set BELAY_OCR_DIR): the router cannot inspect images and does not send them"
+                ),
             }
             ExitCode::SUCCESS
         }
@@ -510,8 +589,8 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
                 warned: Default::default(),
             });
             let model = model.or_else(|| std::env::var_os("BELAY_MODEL_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
-            let installed = match model_roots() {
-                Ok(roots) => model_candidates(&roots, &bundled_models_dirs()),
+            let (installed, ocr_installed) = match model_roots() {
+                Ok(roots) => (model_candidates(&roots, &bundled_models_dirs()), ocr_candidates(&roots, &bundled_models_dirs())),
                 Err(e) => {
                     eprintln!("belay router: {e}");
                     return ExitCode::FAILURE;
@@ -524,7 +603,17 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let state = match RouterState::new(cfg, classifier, audit) {
+            // After the classifier, so the OCR engine uses the ONNX Runtime the model loaded.
+            let ocr_dir = std::env::var_os("BELAY_OCR_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+            let (ocr, ocr_desc) = match ocr_for_serve(ocr_dir, ocr_installed) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("belay router: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let classifier_desc = format!("{classifier_desc}, {ocr_desc}");
+            let state = match RouterState::with_ocr(cfg, classifier, audit, ocr) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("belay router: {e}");
@@ -918,5 +1007,54 @@ mod tests {
         assert!(v.decision >= Decision::Redact);
         assert!(v.spans.iter().any(|s| s.source == SpanSource::Rule), "rule span kept");
         assert!(v.spans.iter().any(|s| s.source == SpanSource::Model), "model adds a span: {:?}", v.spans);
+    }
+
+    /// With the real OCR models (`BELAY_ROUTER_TEST_OCR=<belay-ocr dir>`, feature
+    /// `model`): the engine loads, reads a rendered image, and the router sends
+    /// the redacted text it read in place of the image. The image is synthetic
+    /// (`tests/fixtures/make_ocr_sample.py`).
+    #[cfg(feature = "model")]
+    #[test]
+    fn an_image_is_read_with_ocr_and_its_secret_is_redacted() {
+        use base64::Engine;
+        use belay_router::transform::{self, Ctx, Outcome, Session};
+        let Some(dir) = std::env::var_os("BELAY_ROUTER_TEST_OCR") else {
+            eprintln!("BELAY_ROUTER_TEST_OCR not set: skipped");
+            return;
+        };
+        let (ocr, desc) = super::ocr_for_serve(Some(dir.into()), Vec::new()).expect("the OCR models must load");
+        let ocr = ocr.expect("an explicit OCR folder loads or fails");
+        assert_eq!(desc, "OCR pp-ocrv3");
+        let png: &[u8] = include_bytes!("../tests/fixtures/ocr-sample.png");
+        let text = ocr.read(png).expect("the sample image is read");
+        assert!(text.starts_with("Deploy notes for staging
+Owner: platform team
+GitHub token: ghp_"), "{text}");
+
+        let image = serde_json::json!({"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(png)}});
+        let mut body = serde_json::json!({"messages": [{"role": "user", "content": [image]}]});
+        let classifier = belay_classifier::RuleClassifier::new();
+        let (mut session, key) = (Session::new(), [7u8; 32]);
+        let mut ctx = Ctx {
+            classifier: &classifier,
+            session: &mut session,
+            agent: "claude-code",
+            session_id: "s1",
+            profile: Profile::Balanced,
+            hmac_key: &key,
+            ocr: Some(&*ocr),
+            out: Outcome::default(),
+            tools: Default::default(),
+        };
+        transform::anthropic(&mut ctx, &mut body, "");
+        let out = ctx.out;
+        assert_eq!(out.decision(), Decision::Redact, "{:?}", out.reasons);
+        assert_eq!((out.images_read, out.images_withheld), (1, 0));
+        let block = &body["messages"][0]["content"][0];
+        assert_eq!(block["type"], "text", "the image is not sent");
+        let sent = block["text"].as_str().unwrap();
+        assert!(sent.contains("GitHub token: ⟦BELAY:SECRET.ACCESS_TOKEN:1⟧"), "{sent}");
+        assert!(!sent.contains("ghp_"), "{sent}");
     }
 }

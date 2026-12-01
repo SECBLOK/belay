@@ -24,6 +24,7 @@ hmac = "0.12"
 aho-corasick = "1"
 flate2 = "1"
 getrandom = "0.2"
+base64 = "0.22"
 toml_edit = "0.22"
 
 [dev-dependencies]

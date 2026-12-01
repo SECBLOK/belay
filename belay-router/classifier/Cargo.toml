@@ -13,7 +13,7 @@ model-core = ["dep:fancy-regex", "dep:regex-syntax"]
 # loaded at run time (`load-dynamic`: the model directory's onnxruntime library
 # or ORT_DYLIB_PATH), so nothing is downloaded at build time and the default
 # tree never grows.
-classifier-onnx = ["model-core", "dep:ort", "dep:tokenizers", "dep:sha2"]
+classifier-onnx = ["model-core", "dep:ort", "dep:tokenizers", "dep:sha2", "dep:image"]
 
 [dependencies]
 serde = { workspace = true }
@@ -27,7 +27,13 @@ unicode-normalization = { workspace = true }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "cuda", "directml"], optional = true }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"], optional = true }
 sha2 = { workspace = true, optional = true }
+# Decoding the images the OCR engine reads (model/ocr.rs): only the formats the model APIs accept.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
 
 [[example]]
 name = "model_bench"
+required-features = ["classifier-onnx"]
+
+[[example]]
+name = "ocr_read"
 required-features = ["classifier-onnx"]
