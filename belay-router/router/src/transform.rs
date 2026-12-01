@@ -26,13 +26,23 @@
 //! and go out). Private keys are the exception to the classifier's Block: they
 //! are redacted like other secrets, and the block is decided on its text with
 //! the keys replaced.
+//!
+//! Images: the classifier reads text, so an image is read with a local OCR
+//! engine first and the text it holds is classified as kind `image_ocr`. An
+//! image with nothing sensitive goes out unchanged. One with sensitive text is
+//! not sent: its block is replaced by a text block holding the text Belay
+//! read, with the sensitive values replaced by placeholders. An image that
+//! cannot be read (no OCR engine, an unsupported file, an image given as a URL
+//! or file id) cannot be inspected, so when enforcing it is not sent either:
+//! its block is replaced by a notice. What an image held is kept per session,
+//! so OCR runs once per image and later turns send the same bytes.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Instant;
 
 use belay_classifier::labels::SECRET_PRIVATE_KEY;
-use belay_classifier::{ClassifyRequest, Classifier, Decision, Kind, Profile};
+use belay_classifier::{ClassifyRequest, Classifier, Decision, Kind, Ocr, Profile};
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -46,6 +56,33 @@ const MAX_CACHE_ENTRIES: usize = 100_000;
 const MAX_FINDINGS: usize = 256;
 /// Audit reason for a block whose private keys were redacted instead of blocked.
 const PRIVATE_KEY_REDACTED: &str = "private key material (redacted)";
+/// Largest image (decoded bytes) handed to the OCR engine; a larger one cannot be inspected.
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// What the upstream gets, followed by the redacted text, in place of an image with sensitive text.
+const IMAGE_REDACTED_NOTICE: &str = "[Belay did not send this image because it contains sensitive data. \
+This is the text Belay read from it, with the sensitive values replaced by placeholders:]";
+
+/// What an image held, kept per session by a hash of its encoded bytes.
+#[derive(Clone)]
+enum ImageRead {
+    /// The text the OCR engine read (empty: no legible text).
+    Text(String),
+    /// It could not be read, and why.
+    Unreadable(String),
+}
+
+/// Where an image block's pixels are.
+pub enum ImageSrc<'s> {
+    /// In the request, base64-encoded.
+    Base64 { media_type: &'s str, data: &'s str },
+    /// Not in the request (a URL, a file id) or not understood: why it cannot be inspected.
+    Other(&'static str),
+}
+
+/// What the upstream gets in place of an image that could not be inspected.
+fn image_unreadable_notice(why: &str) -> String {
+    format!("[Belay did not send this image: it could not be inspected ({why}).]")
+}
 
 #[derive(Clone)]
 struct Cached {
@@ -102,12 +139,14 @@ pub struct Session {
     /// Blocks this session blocked, by the same key as `cache`: withheld on every later request
     /// that sends them again. Kept apart from `cache` so `clear_block_cache` does not lift it.
     withheld: HashMap<[u8; 32], Cached>,
+    /// What each image seen this session held, so OCR runs once per image.
+    images: HashMap<[u8; 32], ImageRead>,
     pub last_used: Instant,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Session { vault: Vault::new(), cache: HashMap::new(), withheld: HashMap::new(), last_used: Instant::now() }
+        Session { vault: Vault::new(), cache: HashMap::new(), withheld: HashMap::new(), images: HashMap::new(), last_used: Instant::now() }
     }
 }
 
@@ -149,6 +188,11 @@ pub struct Outcome {
     pub cached_findings: Vec<Value>,
     pub cached_findings_total: usize,
     pub uninspected: Vec<String>,
+    /// Images whose text was inspected: read with OCR on this request or, for an image seen
+    /// before in the session, on an earlier one. Their text counts in the block numbers below.
+    pub images_read: usize,
+    /// Images not sent because they could not be inspected.
+    pub images_withheld: usize,
     pub blocks_classified: usize,
     pub blocks_cached: usize,
     pub classifier_errors: Vec<String>,
@@ -204,6 +248,8 @@ pub struct Ctx<'a> {
     pub session_id: &'a str,
     pub profile: Profile,
     pub hmac_key: &'a [u8; 32],
+    /// The OCR engine images are read with; `None`: images cannot be inspected.
+    pub ocr: Option<&'a dyn Ocr>,
     pub out: Outcome,
     pub tools: ToolCalls,
 }
@@ -226,6 +272,7 @@ fn kind_tag(kind: Kind) -> &'static str {
         Kind::Diff => "diff",
         Kind::Log => "log",
         Kind::RequestBlock => "request_block",
+        Kind::ImageOcr => "image_ocr",
     }
 }
 
@@ -264,19 +311,95 @@ impl<'a> Ctx<'a> {
         self.push_finding(at, &f);
     }
 
-    /// Classify and redact one user-side text block. Returns the replacement
-    /// text, or `None` when the block goes out unchanged.
-    pub fn user_text(&mut self, text: &str, kind: Kind, at: &str) -> Option<String> {
-        if text.is_empty() {
-            return None;
-        }
+    /// The session cache key of a user-side block.
+    fn block_key(&self, text: &str, kind: Kind) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(kind_tag(kind).as_bytes());
         h.update([0u8]);
         h.update(self.tools.current.as_deref().unwrap_or("").as_bytes());
         h.update([0u8]);
         h.update(text.as_bytes());
-        let key: [u8; 32] = h.finalize().into();
+        h.finalize().into()
+    }
+
+    /// Read an image with the OCR engine. Never fails: an image that cannot be read is
+    /// [`ImageRead::Unreadable`].
+    fn read_image(&self, data: &str) -> ImageRead {
+        use base64::Engine;
+        let Some(ocr) = self.ocr else {
+            return ImageRead::Unreadable("no OCR engine is installed".to_string());
+        };
+        if data.len() / 4 * 3 > MAX_IMAGE_BYTES {
+            return ImageRead::Unreadable(format!("it is larger than {} MB", MAX_IMAGE_BYTES / (1024 * 1024)));
+        }
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(data.trim()) {
+            Ok(b) => b,
+            Err(_) => return ImageRead::Unreadable("its data is not valid base64".to_string()),
+        };
+        match ocr.read(&bytes) {
+            Ok(text) => ImageRead::Text(text),
+            Err(e) => ImageRead::Unreadable(e.to_string()),
+        }
+    }
+
+    /// Inspect one user-side image. Returns the text to send in its place, or `None` when the
+    /// image goes out unchanged (nothing sensitive in it, the request is blocked anyway, or the
+    /// router is only observing).
+    pub fn image(&mut self, src: ImageSrc, at: &str) -> Option<String> {
+        let read = match src {
+            ImageSrc::Other(why) => ImageRead::Unreadable(why.to_string()),
+            ImageSrc::Base64 { media_type, data } => {
+                let mut h = Sha256::new();
+                h.update(b"image\0");
+                h.update(media_type.as_bytes());
+                h.update([0u8]);
+                h.update(data.as_bytes());
+                let key: [u8; 32] = h.finalize().into();
+                match self.session.images.get(&key) {
+                    Some(r) => r.clone(),
+                    None => {
+                        let r = self.read_image(data);
+                        if self.session.images.len() >= MAX_CACHE_ENTRIES {
+                            self.session.images.clear();
+                        }
+                        self.session.images.insert(key, r.clone());
+                        r
+                    }
+                }
+            }
+        };
+        match read {
+            ImageRead::Text(text) => {
+                self.out.images_read += 1;
+                if text.trim().is_empty() {
+                    return None;
+                }
+                let withheld = self.session.withheld.contains_key(&self.block_key(&text, Kind::ImageOcr));
+                let out = self.user_text(&text, Kind::ImageOcr, at)?;
+                // A withheld block's replacement is already a notice; a redacted one is the text read.
+                Some(if withheld { out } else { format!("{IMAGE_REDACTED_NOTICE}\n{out}") })
+            }
+            ImageRead::Unreadable(why) => {
+                if self.profile == Profile::Observe {
+                    self.uninspected(at, "image");
+                    return None;
+                }
+                // Fail closed, like a classifier error: what cannot be inspected is not sent.
+                self.out.images_withheld += 1;
+                self.out.raise(Decision::Redact, &[format!("image withheld: it could not be inspected ({why})")]);
+                self.out.modified = true;
+                Some(image_unreadable_notice(&why))
+            }
+        }
+    }
+
+    /// Classify and redact one user-side text block. Returns the replacement
+    /// text, or `None` when the block goes out unchanged.
+    pub fn user_text(&mut self, text: &str, kind: Kind, at: &str) -> Option<String> {
+        if text.is_empty() {
+            return None;
+        }
+        let key = self.block_key(text, kind);
 
         // Blocked on an earlier request: withhold it and let the rest of this request go.
         if let Some(w) = self.session.withheld.get(&key).cloned() {
@@ -506,6 +629,9 @@ const PROTECTED_KEYS: &[&str] = &[
 
 /// Unknown user-side block: redact every free-text string leaf in place.
 fn generic_user_leaves(ctx: &mut Ctx, v: &mut Value, at: &str) {
+    if block_type(v) == "image" {
+        return anthropic_image(ctx, v, at);
+    }
     match v {
         Value::String(s) => {
             if let Some(n) = ctx.user_text(s, Kind::RequestBlock, at) {
@@ -520,7 +646,7 @@ fn generic_user_leaves(ctx: &mut Ctx, v: &mut Value, at: &str) {
         Value::Object(map) => {
             if matches!(
                 map.get("type").and_then(Value::as_str),
-                Some("thinking" | "redacted_thinking" | "reasoning" | "image")
+                Some("thinking" | "redacted_thinking" | "reasoning")
             ) {
                 return;
             }
@@ -649,7 +775,7 @@ fn anthropic_user_block(ctx: &mut Ctx, b: &mut Value, at: &str, text_kind: Kind)
                         let at = format!("{at}[{k}]");
                         match block_type(p) {
                             "text" => rewrite_str(p, "text", |t| ctx.user_text(t, Kind::ToolOutput, &at)),
-                            "image" => ctx.uninspected(&at, "image"),
+                            "image" => anthropic_image(ctx, p, &at),
                             "document" | "search_result" => anthropic_user_block(ctx, p, &at, Kind::ToolOutput),
                             _ => generic_user_leaves(ctx, p, &at),
                         }
@@ -671,10 +797,13 @@ fn anthropic_user_block(ctx: &mut Ctx, b: &mut Value, at: &str, text_kind: Kind)
                     if let Some(Value::Array(parts)) = b.pointer_mut("/source/content") {
                         for (k, p) in parts.iter_mut().enumerate() {
                             let at = format!("{at}.source.content[{k}]");
-                            if block_type(p) == "text" {
-                                rewrite_str(p, "text", |t| ctx.user_text(t, Kind::File, &at));
-                            } else {
-                                ctx.uninspected(&at, block_type(p));
+                            match block_type(p) {
+                                "text" => rewrite_str(p, "text", |t| ctx.user_text(t, Kind::File, &at)),
+                                "image" => anthropic_image(ctx, p, &at),
+                                other => {
+                                    let other = other.to_string();
+                                    ctx.uninspected(&at, &other)
+                                }
                             }
                         }
                     }
@@ -690,9 +819,59 @@ fn anthropic_user_block(ctx: &mut Ctx, b: &mut Value, at: &str, text_kind: Kind)
                 }
             }
         }
-        "image" => ctx.uninspected(at, "image"),
+        "image" => anthropic_image(ctx, b, at),
         "thinking" | "redacted_thinking" => {}
         _ => generic_user_leaves(ctx, b, at),
+    }
+}
+
+/// Put a text block where `b` was, keeping its `cache_control`.
+fn replace_with_text(b: &mut Value, ty: &str, text: String) {
+    let cache = b.get("cache_control").cloned();
+    let mut n = json!({"type": ty, "text": text});
+    if let Some(c) = cache {
+        n["cache_control"] = c;
+    }
+    *b = n;
+}
+
+/// An Anthropic `image` block (in a user message, a tool result or a document).
+fn anthropic_image(ctx: &mut Ctx, b: &mut Value, at: &str) {
+    let replacement = {
+        let src = match b.pointer("/source/type").and_then(Value::as_str) {
+            Some("base64") => match b.pointer("/source/data").and_then(Value::as_str) {
+                Some(data) => ImageSrc::Base64 {
+                    media_type: b.pointer("/source/media_type").and_then(Value::as_str).unwrap_or(""),
+                    data,
+                },
+                None => ImageSrc::Other("it has no data"),
+            },
+            Some("url") => ImageSrc::Other("it is given as a URL, not as data"),
+            Some("file") => ImageSrc::Other("it is given as a file id, not as data"),
+            _ => ImageSrc::Other("its source type is not known"),
+        };
+        ctx.image(src, at)
+    };
+    if let Some(text) = replacement {
+        replace_with_text(b, "text", text);
+    }
+}
+
+/// An OpenAI `input_image` part: `image_url` is a `data:` URL, a web URL, or absent (`file_id`).
+fn openai_image(ctx: &mut Ctx, p: &mut Value, at: &str) {
+    let replacement = {
+        let url = p.get("image_url").and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)));
+        let src = match url {
+            Some(u) => match u.strip_prefix("data:").and_then(|r| r.split_once(";base64,")) {
+                Some((media_type, data)) => ImageSrc::Base64 { media_type, data },
+                None => ImageSrc::Other("it is given as a URL, not as data"),
+            },
+            None => ImageSrc::Other("it is given as a file id, not as data"),
+        };
+        ctx.image(src, at)
+    };
+    if let Some(text) = replacement {
+        replace_with_text(p, "input_text", text);
     }
 }
 
@@ -746,6 +925,7 @@ fn openai_item(ctx: &mut Ctx, item: &mut Value, at: &str) {
                             "output_text" | "text" | "input_text" => {
                                 rewrite_str(p, "text", |t| ctx.assistant_text(t, &at))
                             }
+                            "input_image" if !assistant => openai_image(ctx, p, &at),
                             "refusal" => {}
                             other => ctx.uninspected(&at, other),
                         }
@@ -779,6 +959,7 @@ fn openai_item(ctx: &mut Ctx, item: &mut Value, at: &str) {
                             "input_text" | "text" | "output_text" => {
                                 rewrite_str(p, "text", |t| ctx.user_text(t, Kind::ToolOutput, &at))
                             }
+                            "input_image" => openai_image(ctx, p, &at),
                             other => ctx.uninspected(&at, other),
                         }
                     }
@@ -805,6 +986,43 @@ mod tests {
     const ATTRIBUTION: &str = "x-anthropic-billing-header";
 
     fn run(session: &mut Session, body: &mut Value, openai: bool) -> Outcome {
+        run_with(session, body, openai, None, Profile::Balanced)
+    }
+
+    /// A stand-in OCR engine: an "image" is the UTF-8 text it shows; one starting with `!`
+    /// cannot be read. Counts its calls.
+    #[derive(Default)]
+    struct FakeOcr(std::sync::atomic::AtomicUsize);
+
+    impl FakeOcr {
+        fn calls(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Ocr for FakeOcr {
+        fn read(&self, image: &[u8]) -> Result<String, belay_classifier::OcrError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let text = String::from_utf8_lossy(image).into_owned();
+            match text.strip_prefix('!') {
+                Some(why) => Err(belay_classifier::OcrError::Unsupported(why.to_string())),
+                None => Ok(text),
+            }
+        }
+
+        fn engine_id(&self) -> &str {
+            "fake-ocr"
+        }
+    }
+
+    /// An Anthropic image block whose "pixels" are `shows` (see [`FakeOcr`]).
+    fn image_of(shows: &str) -> Value {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(shows);
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}})
+    }
+
+    fn run_with(session: &mut Session, body: &mut Value, openai: bool, ocr: Option<&dyn Ocr>, profile: Profile) -> Outcome {
         let classifier = RuleClassifier::new();
         let key = [7u8; 32];
         let mut ctx = Ctx {
@@ -812,8 +1030,9 @@ mod tests {
             session,
             agent: "claude-code",
             session_id: "s1",
-            profile: Profile::Balanced,
+            profile,
             hmac_key: &key,
+            ocr,
             out: Outcome::default(),
             tools: Default::default(),
         };
@@ -1011,6 +1230,7 @@ mod tests {
             session_id: "s",
             profile: Profile::Balanced,
             hmac_key: &key,
+            ocr: None,
             out: Outcome::default(),
             tools: Default::default(),
         };
@@ -1119,13 +1339,140 @@ mod tests {
     }
 
     #[test]
-    fn images_are_reported_uninspected_and_untouched() {
+    fn an_image_with_nothing_sensitive_goes_out_unchanged() {
+        let ocr = FakeOcr::default();
         let mut s = Session::new();
-        let img = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}});
+        let img = image_of("Q3 roadmap\nship the importer");
+        let mut body = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, img.clone()]}]});
+        let out = run_with(&mut s, &mut body, false, Some(&ocr), Profile::Balanced);
+        assert_eq!(body["messages"][0]["content"][1], img);
+        assert_eq!(out.decision(), Decision::Allow);
+        assert_eq!((out.images_read, out.images_withheld), (1, 0));
+        assert!(out.uninspected.is_empty(), "the image was inspected: {:?}", out.uninspected);
+    }
+
+    #[test]
+    fn an_image_with_sensitive_text_is_replaced_by_the_redacted_text_read_from_it() {
+        let ocr = FakeOcr::default();
+        let mut s = Session::new();
+        let mut img = image_of(&format!("deploy notes\ntoken {GH}"));
+        img["cache_control"] = json!({"type": "ephemeral"});
+        let new_body = || json!({"messages": [{"role": "user", "content": [img.clone()]}]});
+
+        let mut body = new_body();
+        let out = run_with(&mut s, &mut body, false, Some(&ocr), Profile::Balanced);
+        assert_eq!(out.decision(), Decision::Redact);
+        let block = &body["messages"][0]["content"][0];
+        assert_eq!(block["type"], "text", "the image itself is not sent: {block}");
+        assert_eq!(block["cache_control"], json!({"type": "ephemeral"}), "cache_control is kept");
+        let text = block["text"].as_str().unwrap();
+        assert!(text.starts_with("[Belay did not send this image because it contains sensitive data."), "{text}");
+        assert!(text.ends_with("deploy notes\ntoken ⟦BELAY:SECRET.ACCESS_TOKEN:1⟧"), "{text}");
+        assert!(!serde_json::to_string(&body).unwrap().contains(GH));
+        assert_eq!(out.findings[0]["at"], "messages[0].content[0]");
+        assert_eq!(out.findings[0]["label"], "SECRET.ACCESS_TOKEN");
+
+        // Later turns send the same bytes, and OCR does not run again.
+        let mut again = new_body();
+        run_with(&mut s, &mut again, false, Some(&ocr), Profile::Balanced);
+        assert_eq!(serde_json::to_string(&again).unwrap(), serde_json::to_string(&body).unwrap());
+        assert_eq!(ocr.calls(), 1);
+    }
+
+    #[test]
+    fn an_image_in_a_tool_result_is_inspected_too() {
+        let ocr = FakeOcr::default();
+        let mut s = Session::new();
+        let mut body = json!({"messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "scan.jpg"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [image_of(&format!("key {GH}"))]}]}
+        ]});
+        let out = run_with(&mut s, &mut body, false, Some(&ocr), Profile::Balanced);
+        assert_eq!(out.decision(), Decision::Redact);
+        let part = &body["messages"][1]["content"][0]["content"][0];
+        assert_eq!(part["type"], "text");
+        assert!(part["text"].as_str().unwrap().ends_with("key ⟦BELAY:SECRET.ACCESS_TOKEN:1⟧"), "{part}");
+        assert_eq!(out.findings[0]["at"], "messages[1].content[0].content[0]");
+    }
+
+    #[test]
+    fn an_image_whose_text_blocks_is_blocked_then_withheld() {
+        let ocr = FakeOcr::default();
+        let mut s = Session::new();
+        let new_body = |reply: Option<&str>| {
+            let mut content = vec![image_of("pan=4539148803436467 cvv: 123")];
+            content.extend(reply.map(|r| json!({"type": "text", "text": r})));
+            json!({"messages": [{"role": "user", "content": content}]})
+        };
+        let first = run_with(&mut s, &mut new_body(None), false, Some(&ocr), Profile::Balanced);
+        assert_eq!(first.decision(), Decision::Block);
+
+        let mut body = new_body(Some("ok"));
+        let out = run_with(&mut s, &mut body, false, Some(&ocr), Profile::Balanced);
+        assert_eq!(out.decision(), Decision::Redact, "{:?}", out.reasons);
+        let block = &body["messages"][0]["content"][0];
+        assert_eq!(block["type"], "text");
+        let notice = block["text"].as_str().unwrap();
+        assert!(notice.starts_with("[Belay withheld this content"), "{notice}");
+        assert!(!serde_json::to_string(&body).unwrap().contains("4539148803436467"));
+        assert_eq!(body["messages"][0]["content"][1]["text"], "ok");
+        assert_eq!(ocr.calls(), 1);
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_inspected_is_not_sent() {
+        let ocr = FakeOcr::default();
+        let unreadable = image_of("!truncated file");
+        let by_url = json!({"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}});
+        for (name, img, engine, why) in [
+            ("OCR fails", unreadable.clone(), Some(&ocr as &dyn Ocr), "unsupported image: truncated file"),
+            ("no OCR engine", image_of("anything"), None, "no OCR engine is installed"),
+            ("a URL", by_url, Some(&ocr as &dyn Ocr), "it is given as a URL, not as data"),
+        ] {
+            let mut s = Session::new();
+            let mut body = json!({"messages": [{"role": "user", "content": [img, {"type": "text", "text": "what is this?"}]}]});
+            let out = run_with(&mut s, &mut body, false, engine, Profile::Balanced);
+            assert_eq!(out.decision(), Decision::Redact, "{name}");
+            assert_eq!((out.images_read, out.images_withheld), (0, 1), "{name}");
+            assert_eq!(out.reasons, vec![format!("image withheld: it could not be inspected ({why})")], "{name}");
+            assert_eq!(
+                body["messages"][0]["content"][0],
+                json!({"type": "text", "text": format!("[Belay did not send this image: it could not be inspected ({why}).]")}),
+                "{name}"
+            );
+            assert_eq!(body["messages"][0]["content"][1]["text"], "what is this?", "{name}: the rest goes out");
+        }
+    }
+
+    #[test]
+    fn observing_leaves_an_uninspectable_image_alone_and_reports_it() {
+        let mut s = Session::new();
+        let img = image_of("anything");
         let mut body = json!({"messages": [{"role": "user", "content": [img.clone()]}]});
-        let out = run(&mut s, &mut body, false);
+        let out = run_with(&mut s, &mut body, false, None, Profile::Observe);
         assert_eq!(body["messages"][0]["content"][0], img);
+        assert_eq!(out.decision(), Decision::Allow);
         assert_eq!(out.uninspected, vec!["messages[0].content[0]:image"]);
+    }
+
+    #[test]
+    fn openai_input_images_are_inspected() {
+        use base64::Engine;
+        let ocr = FakeOcr::default();
+        let mut s = Session::new();
+        let data = base64::engine::general_purpose::STANDARD.encode(format!("token {GH}"));
+        let mut body = json!({"input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "read this"},
+            {"type": "input_image", "image_url": format!("data:image/png;base64,{data}")},
+            {"type": "input_image", "image_url": "https://example.invalid/a.png"}
+        ]}]});
+        let out = run_with(&mut s, &mut body, true, Some(&ocr), Profile::Balanced);
+        assert_eq!(out.decision(), Decision::Redact);
+        let parts = &body["input"][0]["content"];
+        assert_eq!(parts[1]["type"], "input_text");
+        assert!(parts[1]["text"].as_str().unwrap().ends_with("token ⟦BELAY:SECRET.ACCESS_TOKEN:1⟧"), "{parts}");
+        assert_eq!(parts[2]["type"], "input_text");
+        assert!(parts[2]["text"].as_str().unwrap().contains("it is given as a URL, not as data"), "{parts}");
     }
 
     #[test]
@@ -1175,6 +1522,7 @@ mod tests {
             session_id: "s",
             profile: Profile::Balanced,
             hmac_key: &key,
+            ocr: None,
             out: Outcome::default(),
             tools: Default::default(),
         };
@@ -1246,6 +1594,7 @@ mod tests {
                 session_id: "s",
                 profile,
                 hmac_key: &key,
+                ocr: None,
                 out: Outcome::default(),
                 tools: Default::default(),
             };

@@ -48,6 +48,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 tempfile = "3"
+base64 = "0.22"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -28,7 +28,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
 use axum::Router;
-use belay_classifier::{Classifier, Decision};
+use belay_classifier::{Classifier, Decision, Ocr};
 use bytes::Bytes;
 use futures_util::Stream;
 use serde_json::{json, Value};
@@ -57,23 +57,37 @@ enum Api {
 pub struct RouterState {
     pub cfg: RouterConfig,
     classifier: Arc<dyn Classifier>,
+    /// Reads the text in images so it can be classified; `None`: images cannot be inspected.
+    ocr: Option<Arc<dyn Ocr>>,
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
     http: reqwest::Client,
     audit: Arc<dyn AuditSink>,
 }
 
 impl RouterState {
+    /// A router without an OCR engine: it cannot inspect images, so when enforcing it does not
+    /// send them (see [`RouterState::with_ocr`]).
     pub fn new(
         cfg: RouterConfig,
         classifier: Arc<dyn Classifier>,
         audit: Arc<dyn AuditSink>,
+    ) -> Result<Arc<RouterState>, String> {
+        Self::with_ocr(cfg, classifier, audit, None)
+    }
+
+    /// A router that reads images with `ocr` and classifies the text they hold.
+    pub fn with_ocr(
+        cfg: RouterConfig,
+        classifier: Arc<dyn Classifier>,
+        audit: Arc<dyn AuditSink>,
+        ocr: Option<Arc<dyn Ocr>>,
     ) -> Result<Arc<RouterState>, String> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .map_err(|e| format!("building HTTP client: {e}"))?;
-        Ok(Arc::new(RouterState { cfg, classifier, sessions: Mutex::new(HashMap::new()), http, audit }))
+        Ok(Arc::new(RouterState { cfg, classifier, ocr, sessions: Mutex::new(HashMap::new()), http, audit }))
     }
 
     fn session(&self, key: &str) -> Arc<Mutex<Session>> {
@@ -291,6 +305,8 @@ fn outcome_row(st: &RouterState, family: Family, endpoint: &str, agent: &str, se
     obj.insert("cached_findings".into(), json!(out.cached_findings));
     obj.insert("cached_findings_total".into(), json!(out.cached_findings_total));
     obj.insert("uninspected".into(), json!(out.uninspected));
+    obj.insert("images_read".into(), json!(out.images_read));
+    obj.insert("images_withheld".into(), json!(out.images_withheld));
     obj.insert("classifier_errors".into(), json!(out.classifier_errors));
     obj.insert("latency_ms".into(), json!(t0.elapsed().as_millis() as u64));
     row
@@ -344,6 +360,7 @@ async fn inspect(st: Arc<RouterState>, family: Family, api: Api, uri: Uri, heade
             session_id: &sid2,
             profile: st2.cfg.profile,
             hmac_key: &st2.cfg.hmac_key,
+            ocr: st2.ocr.as_deref(),
             out: Outcome::default(),
             tools: Default::default(),
         };

@@ -17,6 +17,7 @@
 
 pub mod labels;
 mod normalize;
+pub mod ocr;
 mod rules;
 pub mod validators;
 
@@ -28,10 +29,13 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use labels::{Category, SCHEMA_VERSION};
+pub use ocr::{Ocr, OcrError};
 pub use rules::RuleClassifier;
 
 #[cfg(feature = "classifier-onnx")]
 pub use model::{onnx_runtime_available, ModelClassifier};
+#[cfg(feature = "classifier-onnx")]
+pub use model::ocr::PpOcr;
 
 /// The folders a Belay install may keep its bundled files in (belay-1 under
 /// `models/belay-1`, and the ONNX Runtime library), for the program at `exe`,
@@ -77,6 +81,8 @@ pub enum Kind {
     Diff,
     Log,
     RequestBlock,
+    /// Text an OCR engine read from an image (see [`ocr`]).
+    ImageOcr,
 }
 
 /// Ordered `Allow < Redact < Block`, so `max()` combines verdicts.

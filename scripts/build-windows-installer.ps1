@@ -1,11 +1,13 @@
 # Build the Windows desktop installer locally, the same way
 # .github/workflows/release-desktop.yml does (unsigned), with the Belay Router
-# and the belay-1 model: one installer with everything in it.
+# the belay-1 model and the OCR models images are read with: one installer
+# with everything in it.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1
 #       [-RouterDir <belay-router folder>]
 #       [-ModelDir <folder holding manifest.json, model.onnx, ...>]
 #       [-OrtDir <folder holding onnxruntime.dll, DirectML.dll, ...>]
+#       [-OcrDir <folder holding the three OCR .onnx files>]
 #       [-AllowNoModel]   # build the router without belay-1 (rules only)
 #       [-NoRouter]       # no router, no model
 #
@@ -18,6 +20,9 @@
 # Model folder default: $env:BELAY_MODELS_DIR\belay-1, else
 # %ProgramData%\Belay\models\belay-1 (where `belay model pull` puts it).
 # ONNX Runtime default: the folder of $env:ORT_DYLIB_PATH, else the model folder.
+# OCR models default: the `belay-ocr` folder next to the model folder
+# (scripts\fetch-ocr-models.py downloads them). Without them the installer is
+# still built, but its router cannot inspect images and does not send them.
 #
 # The installer contains whatever model is in that folder. Release installers
 # are built by .github/workflows/release-desktop.yml with the public belay-1
@@ -31,6 +36,7 @@ param(
     [string]$RouterDir = "",
     [string]$ModelDir = "",
     [string]$OrtDir = "",
+    [string]$OcrDir = "",
     [switch]$AllowNoModel,
     [switch]$NoRouter
 )
@@ -46,7 +52,9 @@ function Run($exe, [string[]]$argv) {
 # ---- what goes in ----------------------------------------------------------
 $modelFiles = @('manifest.json', 'model.onnx', 'labels.json', 'calibration.json', 'tokenizer.json', 'tokenizer_config.json')
 $ortFiles = @('onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'DirectML.dll')
+$ocrFiles = @('ch_PP-OCRv3_det_infer.onnx', 'ch_ppocr_mobile_v2.0_cls_infer.onnx', 'ch_PP-OCRv3_rec_infer.onnx')
 $bundleModel = $false
+$bundleOcr = $false
 if (-not $NoRouter) {
     if (-not $RouterDir) { $RouterDir = Join-Path $root 'belay-router' }
     if (-not (Test-Path (Join-Path $RouterDir 'Cargo.toml'))) {
@@ -67,6 +75,14 @@ if (-not $NoRouter) {
         Write-Warning "belay-1 not bundled (missing: $($missing -join ', ')); the router will run rules only."
     } else {
         throw "belay-1 / ONNX Runtime files missing: $($missing -join ', ') (model: $ModelDir, runtime: $OrtDir). Pass -ModelDir/-OrtDir, or -AllowNoModel for a rules-only router."
+    }
+    # The OCR models run on the ONNX Runtime staged with belay-1, so they go in only with it.
+    if (-not $OcrDir) { $OcrDir = Join-Path (Split-Path -Parent $ModelDir) 'belay-ocr' }
+    $missingOcr = @($ocrFiles | Where-Object { -not (Test-Path (Join-Path $OcrDir $_)) })
+    if ($bundleModel -and $missingOcr.Count -eq 0) {
+        $bundleOcr = $true
+    } else {
+        Write-Warning "OCR models not bundled (looked in $OcrDir): the installed router cannot inspect images and will not send them. Run scripts\fetch-ocr-models.py, or pass -OcrDir."
     }
 }
 
@@ -114,6 +130,19 @@ if ($bundleModel) {
 } else {
     Write-Host '== 4/6 no model to stage' -ForegroundColor Cyan
 }
+if ($bundleOcr) {
+    Write-Host "   OCR models from $OcrDir"
+    New-Item -ItemType Directory -Force "$stage\belay-ocr" | Out-Null
+    foreach ($f in $ocrFiles) {
+        Copy-Item (Join-Path $OcrDir $f) "$stage\belay-ocr\$f"
+        $resources["models-staging/belay-ocr/$f"] = "models/belay-ocr/$f"
+    }
+    $notice = Join-Path $OcrDir 'belay-ocr-NOTICE.txt'
+    if (Test-Path $notice) {
+        Copy-Item $notice "$stage\belay-ocr-NOTICE.txt"
+        $resources['models-staging/belay-ocr-NOTICE.txt'] = 'LICENSES/belay-ocr-NOTICE.txt'
+    }
+}
 
 Write-Host '== 5/6 NSIS installer' -ForegroundColor Cyan
 $override = Join-Path $env:TEMP 'belay-ci-override.json'
@@ -149,3 +178,5 @@ if ($bundleModel) {
         Write-Host "Contains a belay-1 bundle that is not the public release (manifest $($manifest.Substring(0, 16))...): do not publish this installer." -ForegroundColor Yellow
     }
 }
+if ($bundleOcr) { Write-Host 'Contains the OCR models (images are read and inspected).' }
+elseif (-not $NoRouter) { Write-Host 'No OCR models: the installed router does not send images.' -ForegroundColor Yellow }

@@ -293,7 +293,7 @@ fn internal(e: impl std::fmt::Display) -> ClassifyError {
     ClassifyError::Internal(e.to_string())
 }
 
-fn sha256_file(p: &Path) -> std::io::Result<String> {
+pub(super) fn sha256_file(p: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(p)?;
     let mut h = Sha256::new();
@@ -339,7 +339,7 @@ pub fn onnx_runtime_available(model_dir: &Path) -> bool {
 
 /// The process-wide ONNX Runtime environment. Only a successful load is kept:
 /// a model folder without a runtime must not stop a later one from loading.
-fn ort_env(model_dir: &Path) -> Result<&'static ort::environment::Environment, ClassifyError> {
+pub(super) fn ort_env(model_dir: &Path) -> Result<&'static ort::environment::Environment, ClassifyError> {
     static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
     if let Some(env) = ENV.get() {
         return Ok(env);

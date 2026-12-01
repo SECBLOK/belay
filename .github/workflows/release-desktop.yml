@@ -49,6 +49,7 @@ on:
       - 'belay-router/**'
       - 'scripts/fetch-onnxruntime.py'
       - 'scripts/stage-router-bundle.sh'
+      - 'scripts/fetch-ocr-models.py'
       - 'scripts/tauri-router-override.py'
       - '.github/workflows/release-desktop.yml'
 
@@ -142,7 +143,9 @@ jobs:
       #  - DirectML.dll next to the programs as well: Windows resolves
       #    onnxruntime.dll's own dependencies from the program's folder, and
       #    would otherwise load the older DirectML.dll from System32;
-      #  - the licences of belay-1 and ONNX Runtime in LICENSES\.
+      #  - <install dir>\models\belay-ocr\ with the OCR models images are read
+      #    with (they run on the same ONNX Runtime);
+      #  - the licences of belay-1, ONNX Runtime and the OCR models in LICENSES\.
       # scripts/stage-router-bundle.sh says where each comes from and how it
       # is checked.
       - name: Build belay-router + stage belay-1 and ONNX Runtime
@@ -155,15 +158,18 @@ jobs:
           cp "$stage/belay-1/DirectML.dll" "$stage/"
 
       # Load the staged model with the staged ONNX Runtime and classify one
-      # synthetic text, so an installer whose model or runtime does not load
-      # never gets built. CPU: the runner has no GPU.
-      - name: Check the staged model loads
+      # synthetic text, and read a synthetic image with the staged OCR models,
+      # so an installer whose model, OCR or runtime does not load never gets
+      # built. CPU: the runner has no GPU.
+      - name: Check the staged model and OCR load
         env:
           BELAY_ROUTER_TEST_MODEL: ${{ github.workspace }}\desktop\src-tauri\models-staging\belay-1
+          BELAY_ROUTER_TEST_OCR: ${{ github.workspace }}\desktop\src-tauri\models-staging\belay-ocr
+          ORT_DYLIB_PATH: ${{ github.workspace }}\desktop\src-tauri\models-staging\belay-1\onnxruntime.dll
           BELAY_MODEL_DEVICE: cpu
         run: >
-          cargo test --release --manifest-path belay-router/Cargo.toml --bin belay-router
-          a_model_dir_runs_rules_and_belay_1_together -- --nocapture
+          cargo test --release --manifest-path belay-router/Cargo.toml --bin belay-router --
+          --nocapture a_model_dir_runs_rules_and_belay_1_together an_image_is_read_with_ocr_and_its_secret_is_redacted
 
       # beforeBuildCommand is bash-only and Tauri runs it via cmd on Windows, so
       # override it to a no-op (we already built the frontend + sidecar). Force the
@@ -354,13 +360,15 @@ jobs:
           cp belay-router/target/release/belay-router "desktop/src-tauri/binaries/belay-router-${triple}"
           bash scripts/stage-router-bundle.sh belay-router/target/release/belay-router linux-x64 desktop/src-tauri/models-staging
 
-      - name: Check the staged model loads
+      - name: Check the staged model and OCR load
         env:
           BELAY_ROUTER_TEST_MODEL: ${{ github.workspace }}/desktop/src-tauri/models-staging/belay-1
+          BELAY_ROUTER_TEST_OCR: ${{ github.workspace }}/desktop/src-tauri/models-staging/belay-ocr
+          ORT_DYLIB_PATH: ${{ github.workspace }}/desktop/src-tauri/models-staging/belay-1/libonnxruntime.so
           BELAY_MODEL_DEVICE: cpu
         run: >
-          cargo test --release --manifest-path belay-router/Cargo.toml --bin belay-router
-          a_model_dir_runs_rules_and_belay_1_together -- --nocapture
+          cargo test --release --manifest-path belay-router/Cargo.toml --bin belay-router --
+          --nocapture a_model_dir_runs_rules_and_belay_1_together an_image_is_read_with_ocr_and_its_secret_is_redacted
 
       - name: Build deb + AppImage (unsigned)
         working-directory: desktop/src-tauri
@@ -385,7 +393,9 @@ jobs:
           listing="$(dpkg-deb -c "${{ steps.find.outputs.deb }}")"
           for p in usr/bin/belay usr/bin/belay-router usr/lib/Belay/models/belay-1/model.onnx \
                    usr/lib/Belay/models/belay-1/manifest.json usr/lib/Belay/models/belay-1/libonnxruntime.so \
-                   usr/lib/Belay/LICENSES/belay-1-NOTICE.txt usr/lib/Belay/LICENSES/onnxruntime-LICENSE.txt; do
+                   usr/lib/Belay/models/belay-ocr/ch_PP-OCRv3_rec_infer.onnx \
+                   usr/lib/Belay/LICENSES/belay-1-NOTICE.txt usr/lib/Belay/LICENSES/onnxruntime-LICENSE.txt \
+                   usr/lib/Belay/LICENSES/belay-ocr-NOTICE.txt; do
             # dpkg-deb lists paths with or without a leading "./".
             if ! grep -Eq " (\./)?$p\$" <<<"$listing"; then
               echo "::error::$p is not in the .deb"; echo "$listing" | grep -E 'usr/(bin|lib/Belay)/' >&2; exit 1
@@ -514,14 +524,16 @@ jobs:
           bash scripts/stage-router-bundle.sh "$bin" ${{ matrix.ort }} desktop/src-tauri/models-staging
 
       # The runner is Apple Silicon, so only that build's model can be loaded here.
-      - name: Check the staged model loads
+      - name: Check the staged model and OCR load
         if: matrix.ort != 'none'
         env:
           BELAY_ROUTER_TEST_MODEL: ${{ github.workspace }}/desktop/src-tauri/models-staging/belay-1
+          BELAY_ROUTER_TEST_OCR: ${{ github.workspace }}/desktop/src-tauri/models-staging/belay-ocr
+          ORT_DYLIB_PATH: ${{ github.workspace }}/desktop/src-tauri/models-staging/belay-1/libonnxruntime.dylib
           BELAY_MODEL_DEVICE: cpu
         run: >
-          cargo test --release --manifest-path belay-router/Cargo.toml --bin belay-router
-          a_model_dir_runs_rules_and_belay_1_together -- --nocapture
+          cargo test --release --manifest-path belay-router/Cargo.toml --bin belay-router --
+          --nocapture a_model_dir_runs_rules_and_belay_1_together an_image_is_read_with_ocr_and_its_secret_is_redacted
 
       - name: Build dmg + app (unsigned)
         working-directory: desktop/src-tauri
@@ -539,6 +551,7 @@ jobs:
             need="$need Contents/Resources/models/belay-1/model.onnx Contents/Resources/models/belay-1/manifest.json"
             need="$need Contents/Resources/models/belay-1/libonnxruntime.dylib Contents/Resources/LICENSES/belay-1-NOTICE.txt"
             need="$need Contents/Resources/LICENSES/onnxruntime-LICENSE.txt"
+            need="$need Contents/Resources/models/belay-ocr/ch_PP-OCRv3_rec_infer.onnx Contents/Resources/LICENSES/belay-ocr-NOTICE.txt"
           fi
           for p in $need; do
             if [ ! -f "$app/$p" ]; then

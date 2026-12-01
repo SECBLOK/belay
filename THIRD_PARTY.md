@@ -124,8 +124,8 @@ file retains its upstream copyright/license header and per-rule `meta`
 
 The desktop installers include the Belay Router (`belay-router`, built from
 `belay-router/` in this repository). The Windows, Linux and Apple Silicon
-macOS installers also include two third-party components it runs; the Intel
-macOS installer has the router only. Both components are copied unmodified,
+macOS installers also include three third-party components it runs; the Intel
+macOS installer has the router only. The components are copied unmodified,
 and their licence files go into the installed `LICENSES` folder.
 
 ### belay-1 0.2.0-rc1 — https://github.com/SECBLOK/belay_model (Apache-2.0)
@@ -154,3 +154,35 @@ Microsoft Corporation.
 The installers carry the wheel's `LICENSE` and `ThirdPartyNotices.txt` as
 `LICENSES/onnxruntime-LICENSE.txt` and
 `LICENSES/onnxruntime-ThirdPartyNotices.txt`.
+
+### PP-OCRv3 OCR models — https://github.com/PaddlePaddle/PaddleOCR (Apache-2.0)
+
+The three ONNX models the router reads images with, installed in
+`models/belay-ocr`: PaddleOCR's PP-OCRv3 text detector
+(`ch_PP-OCRv3_det_infer.onnx`) and recogniser (`ch_PP-OCRv3_rec_infer.onnx`)
+and its mobile text-direction classifier
+(`ch_ppocr_mobile_v2.0_cls_infer.onnx`). Copyright PaddlePaddle Authors. They
+were converted to ONNX by the RapidOCR project
+(https://github.com/RapidAI/RapidOCR, Apache-2.0) and are taken unmodified
+from its pinned `rapidocr_onnxruntime` 1.2.3 wheel on PyPI
+(`scripts/fetch-ocr-models.py` checks the wheel's SHA-256 and each model's).
+The router checks each file against the SHA-256 pinned in
+`belay-router/classifier/src/model/ocr.rs`. The installers carry
+`LICENSES/belay-ocr-NOTICE.txt`, which names the models, their source and
+their licence.
+
+## RapidOCR — https://github.com/RapidAI/RapidOCR (Apache-2.0)
+
+The router's OCR engine (`belay-router/classifier/src/model/ocr.rs` and
+`ocr_image.rs`) is a Rust port of the inference pipeline of RapidOCR 1.2.3
+(`rapidocr_onnxruntime`), which is itself derived from PaddleOCR
+(Apache-2.0, Copyright (c) 2020 PaddlePaddle Authors): the detector's
+pre- and post-processing, the box cropping, the text-direction check and the
+CTC decoding follow that code step by step, with the same constants, so the
+text read matches what belay-1 was trained on. No RapidOCR or PaddleOCR source
+file is included; the port is new Rust code distributed under this project's
+licence, with this attribution as the Apache-2.0 notice for the work it is
+derived from. Two steps reproduce the behaviour of libraries that pipeline
+calls: OpenCV's (Apache-2.0) bilinear resize and polygon fill, and the Clipper
+library's (Boost Software License 1.0) polygon offsetting, both
+reimplemented from their documented algorithms.

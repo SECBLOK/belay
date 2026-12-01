@@ -17,6 +17,10 @@ pub mod cache;
 #[cfg(feature = "classifier-onnx")]
 mod runtime;
 #[cfg(feature = "classifier-onnx")]
+pub mod ocr;
+#[cfg(feature = "classifier-onnx")]
+mod ocr_image;
+#[cfg(feature = "classifier-onnx")]
 pub use runtime::{onnx_runtime_available, Analysis, Device, ModelClassifier};
 
 #[cfg(all(test, feature = "classifier-onnx"))]

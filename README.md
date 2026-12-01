@@ -323,6 +323,9 @@ From the next release, the desktop installers include the router:
 | macOS, Apple Silicon (`belay-aarch64.dmg`) | yes | yes, CPU (macOS 14 or later) |
 | macOS, Intel (`belay-x64.dmg`) | yes | no: ONNX Runtime 1.24.4 has no Intel macOS build, so the router runs its rules only |
 
+Where the last column says yes, the installer also carries the OCR models the
+router reads images with (they run on the same ONNX Runtime).
+
 The plain `belay-<target>` downloads are the `belay` program alone.
 Where it is installed next to `belay`, `belay router ...` and
 `belay model ...` run it with the same arguments. Where it is not, those
@@ -334,7 +337,8 @@ desktop installer without the router. Without `-NoRouter` it also builds
 the router from `belay-router/` (or `-RouterDir`) and bundles it, and belay-1 if it finds the model and ONNX Runtime files (in
 `$env:BELAY_MODELS_DIR\belay-1` or `%ProgramData%\Belay\models\belay-1` by
 default); `-AllowNoModel` lets the build go ahead without them, giving a
-rules-only router. When you upgrade an install built this way, the Belay
+rules-only router. With belay-1 it also bundles the OCR models when a
+`belay-ocr` folder sits next to the model folder (or `-OcrDir` names one). When you upgrade an install built this way, the Belay
 service restarts on its own, and if autostart is on the router comes back
 when the desktop app opens.
 
@@ -442,6 +446,37 @@ router's cache. Private keys are redacted rather than blocked: the key leaves as
 decided on the text with its keys replaced, so a key next to a card number and
 its CVV is still blocked.
 
+**Images are read before they are sent.** belay-1 reads text, so the router
+first reads an image with a local OCR engine and then classifies the text it
+holds, like any other content (kind `image_ocr`). This covers images you paste
+or attach and images a tool returns (for example when the agent opens a
+screenshot or a scan).
+
+- An image with no text, or with nothing sensitive in its text, is sent
+  unchanged.
+- An image with sensitive text is not sent. Its place in the request is taken
+  by the text Belay read from it, with the sensitive values replaced by
+  placeholders, so the model can still work with the rest.
+- An image whose text blocks (bulk personal records, health facts about a named
+  person, a card number with its security code) blocks the request, and is
+  withheld afterwards like any other blocked content.
+- An image the router cannot read is not sent either, and its place is taken
+  by a notice saying so. That is the case when no OCR models are installed
+  (the Intel macOS installer, a router installed without them), for an image
+  given as a URL or a file id instead of data, for an animated PNG or WebP, a
+  GIF with more than 8 frames, and for files over 20 MB or 40 megapixels.
+  With `--observe` such an image is sent and logged as *uninspected*.
+
+The OCR engine is a port of RapidOCR 1.2.3 running PaddleOCR's PP-OCRv3
+models, the engine belay-1's image training data was read with, so belay-1
+sees the same kind of text, misreadings included. It runs on the CPU and takes
+about one to three seconds for a screen-sized image, once per image per
+session. The router looks for the models in a `belay-ocr` folder next to
+`belay-1` (in the models folders, then where an installer bundled them), or in
+`$BELAY_OCR_DIR`; `belay model path` says whether it found them. Each file is
+checked against a SHA-256 pinned in the router. `scripts/fetch-ocr-models.py`
+downloads them.
+
 Each decision is appended to Belay's audit log (`event: "router/request"`), or
 to `~/.belay/router-audit.ndjson` when that log is not writable by your user.
 An entry records labels, offsets and an HMAC of each value under a local key,
@@ -450,8 +485,12 @@ and never the raw content or credentials.
 > **Known limits (preview).** Anthropic's gateway guidance asks proxies to
 > "inspect without modifying". Redaction here is deterministic per session, but
 > it is still a body rewrite, so validate it with your own workload first.
-> Images, PDFs and `url`/`file` sources are audited as *uninspected* and passed
-> through. Proxying a subscription (Claude Pro/Max or ChatGPT) login through a
+> PDFs and other non-text documents are audited as *uninspected* and passed
+> through. An image is checked for the text OCR can read in it, not for what
+> it shows: a photo of a face or a diagram carries no text to classify, and
+> small, low-contrast or handwritten text can be misread or missed (the OCR
+> models read Latin script and Chinese).
+> Proxying a subscription (Claude Pro/Max or ChatGPT) login through a
 > content-modifying proxy has not been cleared against either provider's
 > terms. A few Claude Code calls go straight to `api.anthropic.com`
 > regardless of `ANTHROPIC_BASE_URL`: the fast-mode check and the WebFetch
