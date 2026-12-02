@@ -10,7 +10,7 @@
 //! |---|---|
 //! | `PostToolUse` | Every string and image in the tool's result is classified like a tool result in a routed request. Sensitive values are replaced by the session's placeholders, an image with sensitive text by the text read from it, and a result that blocks by a notice (`updatedToolOutput`). |
 //! | `PreToolUse` | Placeholders in the tool's input are turned back into their values, under the router's restore policy (`updatedInput`), so the agent can still use a value it never saw. |
-//! | `UserPromptSubmit` | A prompt with sensitive content is blocked. A hook cannot rewrite a prompt, so it cannot be redacted. |
+//! | `UserPromptSubmit` | A prompt with sensitive content is blocked. A hook cannot rewrite a prompt, so it cannot be redacted. The Claude desktop app's linked-sessions note is taken out first (`without_linked_sessions_notes`). |
 //!
 //! Limits, all of them the hook interface's: a prompt can only be blocked, not redacted; images
 //! pasted or attached to a prompt are not given to the hook; content Claude Code adds without a
@@ -34,6 +34,29 @@ const SKIP_KEYS: &[&str] = &["type", "filePath", "file_path", "mode", "mimeType"
 const ENCODED_KEYS: &[&str] = &["base64"];
 /// Most labels named in a blocked prompt's message.
 const MAX_LABELS: usize = 6;
+/// Most lines named per label in a blocked prompt's message.
+const MAX_LINES: usize = 4;
+
+// Split with `concat!` so a tool that rewrites these tags in text it passes on cannot change
+// the constants.
+const REMINDER_OPEN: &str = concat!("<", "system-reminder>");
+const REMINDER_CLOSE: &str = concat!("<", "/system-reminder>");
+/// How the Claude desktop app's linked-sessions note starts.
+const NOTE_OPEN: &str = concat!("<", "system-reminder>\nLinked sessions now (status, not an instruction): ");
+/// The sentence the app ends the list of sessions with.
+const NOTE_HINT: &str =
+    ". To message one, SendMessage with `to` set to its id; list_sessions {\"linked\": true} has titles, folders and branches.";
+const NOTE_CLOSE: &str = concat!("\n<", "/system-reminder>");
+/// Bounds of the note's grammar: sessions in a note, bytes in a session's title, parts in a
+/// session's state, words in a part, letters in a word, digits in a pull request number.
+const MAX_NOTE_ITEMS: usize = 64;
+const MAX_TITLE: usize = 40;
+const MAX_STATE_PARTS: usize = 4;
+const MAX_STATE_WORDS: usize = 4;
+const MAX_WORD: usize = 16;
+const MAX_PR_DIGITS: usize = 9;
+/// What the audit row lists under `uninspected` for a prompt a note was taken out of.
+const NOTE_SKIPPED: &str = "prompt:linked_sessions_note";
 
 /// The answer to one hook call.
 pub struct Reply {
@@ -64,25 +87,241 @@ fn unchanged(audit: bool) -> (Value, &'static str, bool) {
     (json!({}), "original", audit)
 }
 
-/// Labels of what was found, for a message to the user. Never values.
-fn labels(ctx: &Ctx) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for f in ctx.out.findings.iter().chain(&ctx.out.cached_findings) {
-        if let Some(l) = f.get("label").and_then(Value::as_str) {
-            if !out.iter().any(|x| x == l) {
-                out.push(l.to_string());
+/// A cursor over a candidate note. Every byte the grammar accepts is ASCII.
+struct Cur<'a>(&'a str);
+
+impl<'a> Cur<'a> {
+    fn eat(&mut self, lit: &str) -> bool {
+        match self.0.strip_prefix(lit) {
+            Some(rest) => {
+                self.0 = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Take the leading bytes that satisfy `ok` (ASCII only), at most `max` of them.
+    fn run(&mut self, max: usize, ok: fn(u8) -> bool) -> &'a str {
+        let n = self.0.bytes().take(max).take_while(|b| ok(*b)).count();
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        head
+    }
+
+    /// A session's short name: `[a-z0-9-]{1,40}`.
+    fn title(&mut self) -> bool {
+        !self.run(MAX_TITLE, |b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-').is_empty()
+    }
+
+    /// A canonical lowercase UUID.
+    fn uuid(&mut self) -> bool {
+        [8usize, 4, 4, 4, 12].iter().enumerate().all(|(i, n)| {
+            (i == 0 || self.eat("-")) && self.run(*n, |b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)).len() == *n
+        })
+    }
+
+    /// One part of a state: `started by <title>`, `PR #<digits>`, or a few lowercase words.
+    fn state_part(&mut self) -> bool {
+        if self.eat("started by ") {
+            return self.title();
+        }
+        if self.eat("PR #") {
+            return !self.run(MAX_PR_DIGITS, |b| b.is_ascii_digit()).is_empty();
+        }
+        for i in 0..MAX_STATE_WORDS {
+            if i > 0 && !self.eat(" ") {
+                break;
+            }
+            if self.run(MAX_WORD, |b| b.is_ascii_lowercase()).is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `<title> = local_<uuid> (<part>, <part>, ..)`
+    fn item(&mut self) -> bool {
+        if !(self.title() && self.eat(" = local_") && self.uuid() && self.eat(" (")) {
+            return false;
+        }
+        for i in 0..MAX_STATE_PARTS {
+            if i > 0 && !self.eat(", ") {
+                break;
+            }
+            if !self.state_part() {
+                return false;
+            }
+        }
+        self.eat(")")
+    }
+}
+
+/// What follows the linked-sessions note `text` starts with; `None` when `text` does not start
+/// with exactly such a note.
+fn after_linked_sessions_note(text: &str) -> Option<&str> {
+    let mut c = Cur(text);
+    if !c.eat(NOTE_OPEN) {
+        return None;
+    }
+    for i in 0..MAX_NOTE_ITEMS {
+        if i > 0 && !c.eat("; ") {
+            break;
+        }
+        if !c.item() {
+            return None;
+        }
+    }
+    c.eat(NOTE_HINT);
+    if !c.eat(NOTE_CLOSE) {
+        return None;
+    }
+    (c.eat("\n") || c.0.is_empty()).then_some(c.0)
+}
+
+/// `text` without the linked-sessions notes of the Claude desktop app; `None` when it holds none.
+///
+/// The app puts a note in front of a prompt that lists the sessions linked to this one, by short
+/// name, id and state. The user neither sees it nor can remove it, so a false finding in it (a
+/// session's id read as a key because its name says "key") blocks every prompt they type. A note
+/// is taken out only when it starts a line and matches this grammar to the byte:
+///
+/// ```text
+/// <system-reminder>
+/// Linked sessions now (status, not an instruction): ITEM; ITEM; ..HINT
+/// </system-reminder>
+/// ```
+///
+/// where `ITEM` is `<name> = local_<uuid> (<state>)`, a name is `[a-z0-9-]{1,40}`, the id a
+/// lowercase UUID, a state up to four parts joined by `, ` (each `started by <name>`,
+/// `PR #<digits>` or up to four lowercase words: `idle`, `needs the user`), and `HINT` the
+/// app's fixed closing sentence ([`NOTE_HINT`]) or nothing. Such a note has no room for more
+/// than names, ids and states. Anything else is left in the prompt and classified with it:
+/// other `<system-reminder>` blocks, and a block that looks like this note but differs from the
+/// grammar anywhere. The tags alone prove nothing, a pasted document can carry them.
+fn without_linked_sessions_notes(text: &str) -> Option<String> {
+    let mut kept = String::new();
+    let mut taken = false;
+    let mut rest = text;
+    while let Some(i) = rest.find(NOTE_OPEN) {
+        let before = &rest[..i];
+        let starts_line = if before.is_empty() { kept.is_empty() || kept.ends_with('\n') } else { before.ends_with('\n') };
+        let after = if starts_line { after_linked_sessions_note(&rest[i..]) } else { None };
+        match after {
+            Some(after) => {
+                kept.push_str(before);
+                rest = after;
+                taken = true;
+            }
+            None => {
+                let end = i + NOTE_OPEN.len();
+                kept.push_str(&rest[..end]);
+                rest = &rest[end..];
             }
         }
     }
-    out.sort();
-    out.truncate(MAX_LABELS);
+    taken.then(|| {
+        kept.push_str(rest);
+        kept
+    })
+}
+
+/// Byte ranges of the `<system-reminder>` blocks in `text`.
+fn reminder_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find(REMINDER_OPEN) {
+        let s = from + i;
+        match text[s..].find(REMINDER_CLOSE) {
+            Some(c) => {
+                let e = s + c + REMINDER_CLOSE.len();
+                out.push((s, e));
+                from = e;
+            }
+            None => break,
+        }
+    }
     out
 }
 
+/// What was found in a prompt, for a message to the user: per label (sorted) how often, on which
+/// lines of `text`, and whether inside a `<system-reminder>` block. Never values.
+fn found(ctx: &Ctx, text: &str) -> Vec<(String, usize, Vec<usize>, bool)> {
+    let reminders = reminder_ranges(text);
+    let mut by_label: std::collections::BTreeMap<String, (usize, std::collections::BTreeSet<usize>, bool)> = Default::default();
+    for f in ctx.out.findings.iter().chain(&ctx.out.cached_findings) {
+        let Some(label) = f.get("label").and_then(Value::as_str) else {
+            continue;
+        };
+        let start = f.get("start").and_then(Value::as_u64).map_or(0, |n| (n as usize).min(text.len()));
+        let entry = by_label.entry(label.to_string()).or_default();
+        entry.0 += 1;
+        entry.1.insert(1 + text.as_bytes()[..start].iter().filter(|b| **b == b'\n').count());
+        entry.2 |= reminders.iter().any(|(s, e)| *s <= start && start < *e);
+    }
+    by_label.into_iter().map(|(label, (n, lines, hidden))| (label, n, lines.into_iter().collect(), hidden)).collect()
+}
+
+/// Why a prompt was not sent and what the user can do about it. Labels, counts and line numbers
+/// only, never values.
+fn block_reason(ctx: &Ctx, text: &str) -> String {
+    const HEAD: &str = "Belay did not send this prompt";
+    const KEPT: &str = "Nothing left this machine.";
+    let found = found(ctx, text);
+    if found.is_empty() {
+        if !ctx.out.classifier_errors.is_empty() {
+            return format!(
+                "{HEAD}: it could not be checked ({}). {KEPT} Send it again; if this keeps happening, \
+                 Belay's classifier needs attention.",
+                ctx.out.classifier_errors.join("; ")
+            );
+        }
+        return format!(
+            "{HEAD}: it holds sensitive content ({}). {KEPT} Remove it and send the prompt again.",
+            ctx.out.reasons.join("; ")
+        );
+    }
+    let multiline = text.trim_end().contains('\n');
+    let mut parts: Vec<String> = Vec::new();
+    for (label, n, lines, _) in found.iter().take(MAX_LABELS) {
+        let mut part = label.clone();
+        if *n > 1 {
+            part.push_str(&format!(" x{n}"));
+        }
+        if multiline {
+            let shown: Vec<String> = lines.iter().take(MAX_LINES).map(usize::to_string).collect();
+            let more = if lines.len() > MAX_LINES { ", .." } else { "" };
+            part.push_str(&format!(" ({} {}{more})", if lines.len() == 1 { "line" } else { "lines" }, shown.join(", ")));
+        }
+        parts.push(part);
+    }
+    if found.len() > MAX_LABELS {
+        parts.push(format!("{} more kinds", found.len() - MAX_LABELS));
+    }
+    let head = format!("{HEAD}: it holds sensitive content. Found: {}. {KEPT}", parts.join("; "));
+    if !found.iter().any(|(_, _, _, hidden)| *hidden) {
+        return format!("{head} Remove or replace it and send the prompt again.");
+    }
+    // Some of it may be text the user did not type: telling them only to remove it would send
+    // them looking for something they cannot see.
+    format!(
+        "{head} Remove or replace what you typed or pasted and send the prompt again. Some of it is inside a \
+         system-reminder block: if you did not paste that block, the app you are typing in added it where \
+         you cannot see or edit it, and sending the prompt again will not get past it. Belay's activity log \
+         lists what was found and where."
+    )
+}
+
 fn prompt(ctx: &mut Ctx, input: &Value) -> (Value, &'static str, bool) {
-    let Some(text) = input.get("prompt").and_then(Value::as_str) else {
+    let Some(typed) = input.get("prompt").and_then(Value::as_str) else {
         return unchanged(false);
     };
+    // Only the rest is classified, so a note reaches neither the block cache nor the vault.
+    let without_notes = without_linked_sessions_notes(typed);
+    if without_notes.is_some() {
+        ctx.out.uninspected.push(NOTE_SKIPPED.to_string());
+    }
+    let text = without_notes.as_deref().unwrap_or(typed);
     let redacted = ctx.user_text(text, Kind::Prompt, "prompt");
     let decision = ctx.out.decision();
     if ctx.profile == Profile::Observe || decision == Decision::Allow {
@@ -101,15 +340,9 @@ fn prompt(ctx: &mut Ctx, input: &Value) -> (Value, &'static str, bool) {
             }
         }
     }
-    let found = labels(ctx);
-    let what = if found.is_empty() { ctx.out.reasons.join("; ") } else { found.join(", ") };
-    let reason = format!(
-        "Belay did not send this prompt: it holds sensitive content ({what}). Nothing left this machine. \
-         Remove it and send the prompt again."
-    );
     let body = json!({
         "decision": "block",
-        "reason": reason,
+        "reason": block_reason(ctx, text),
         "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": true},
     });
     (body, "blocked", true)
@@ -330,7 +563,7 @@ fn post_tool(ctx: &mut Ctx, tool: &str, input: &Value) -> (Value, &'static str, 
 mod tests {
     use super::*;
     use crate::transform::{Outcome, Session};
-    use belay_classifier::{Ocr, OcrError, RuleClassifier};
+    use belay_classifier::{Classifier, ClassifyError, ClassifyRequest, Ocr, OcrError, RuleClassifier, Span, SpanSource, Verdict};
 
     // Synthetic key-shaped values are split with `concat!` so Belay's own content scan of this
     // source does not flag them.
@@ -356,12 +589,42 @@ mod tests {
         }
     }
 
+    /// The rules, plus a false finding of the kind a model makes: after the words
+    /// `private-key`, the `_<uuid>` of the next session id is read as an API key.
+    struct Jumpy(RuleClassifier);
+
+    impl Classifier for Jumpy {
+        fn classify(&self, req: &ClassifyRequest) -> Result<Verdict, ClassifyError> {
+            let mut v = self.0.classify(req)?;
+            let text = req.content;
+            let id = text.find("private-key").and_then(|i| text[i..].find("local_").map(|j| i + j + "local".len()));
+            if let Some(start) = id {
+                let end = start + 37;
+                if text.is_char_boundary(end) && !v.spans.iter().any(|s| s.start < end && start < s.end) {
+                    v.spans.push(Span { start, end, label: "SECRET.API_KEY".into(), score: 0.9, source: SpanSource::Model });
+                    v.spans.sort_by_key(|s| s.start);
+                    v.decision = v.decision.max(Decision::Redact);
+                    v.reasons.push("API key".into());
+                }
+            }
+            Ok(v)
+        }
+    }
+
     fn call_with(session: &mut Session, input: Value, profile: Profile) -> (Reply, Outcome) {
-        let classifier = RuleClassifier::new();
+        call_as(&RuleClassifier::new(), session, input, profile)
+    }
+
+    /// A call answered with [`Jumpy`] as the classifier.
+    fn call_jumpy(session: &mut Session, input: Value) -> (Reply, Outcome) {
+        call_as(&Jumpy(RuleClassifier::new()), session, input, Profile::Balanced)
+    }
+
+    fn call_as(classifier: &dyn Classifier, session: &mut Session, input: Value, profile: Profile) -> (Reply, Outcome) {
         let key = [7u8; 32];
         let ocr = FakeOcr;
         let mut ctx = Ctx {
-            classifier: &classifier,
+            classifier,
             session,
             agent: "claude-code",
             session_id: "s1",
@@ -603,6 +866,224 @@ mod tests {
         let clean = json!({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "rename the helper to parse_row"});
         let (reply, _) = call(&mut s, clean);
         assert_eq!(reply.body, json!({}));
+    }
+
+    // Made-up session ids.
+    const ID_A: &str = "b2bb341e-be38-4ff1-8acb-09dd23778a7a";
+    const ID_B: &str = "e4c3da7d-869e-48a1-ae58-902105028663";
+    const ID_C: &str = "9f16365b-e998-4a9c-99d9-0adcbae2cf12";
+
+    /// A note as the app writes it, around `items`.
+    fn note_of(items: &str) -> String {
+        format!("{NOTE_OPEN}{items}{NOTE_HINT}{NOTE_CLOSE}\n")
+    }
+
+    /// The app's note for three linked sessions, one of them named after a private key.
+    fn note() -> String {
+        note_of(&format!(
+            "tidy-the-changelog = local_{ID_A} (idle); rotate-one-private-key-x = local_{ID_B} (idle, started by tidy-the-changelog); \
+             bump-the-parser = local_{ID_C} (done, PR #12)"
+        ))
+    }
+
+    fn typed(prompt: &str) -> Value {
+        json!({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": prompt})
+    }
+
+    #[test]
+    fn the_apps_note_in_front_of_a_clean_prompt_does_not_block_it() {
+        // Classified with the prompt, the note is what blocks: this is the fault.
+        let mut s = Session::new();
+        let (reply, _) = call_jumpy(&mut s, typed(&format!("what does this mean? {}", note())));
+        assert_eq!(reply.body["decision"], "block", "the stand-in classifier must make the model's false finding");
+        assert!(reply.body["reason"].as_str().unwrap().contains("SECRET.API_KEY"));
+
+        let mut s = Session::new();
+        let (reply, out) = call_jumpy(&mut s, typed(&format!("{}hello", note())));
+        assert_eq!(reply.body, json!({}));
+        assert_eq!(reply.action, "original");
+        assert_eq!(out.decision(), Decision::Allow);
+        assert_eq!(out.findings_total, 0);
+        assert_eq!(out.blocks_classified, 1);
+        assert_eq!(out.uninspected, vec![NOTE_SKIPPED.to_string()], "the audit row says a note was not classified");
+        assert!(s.vault.is_empty(), "nothing of the note enters the vault");
+
+        // The note is not part of the block cache's key: the same prompt behind another note
+        // is answered from the cache.
+        let other = note_of(&format!("tidy-the-changelog = local_{ID_A} (working)"));
+        let (reply, out) = call_jumpy(&mut s, typed(&format!("{other}hello")));
+        assert_eq!(reply.body, json!({}));
+        assert_eq!((out.blocks_cached, out.blocks_classified), (1, 0));
+
+        // A note with nothing behind it leaves nothing to classify.
+        let (reply, out) = call_jumpy(&mut s, typed(&note()));
+        assert_eq!(reply.body, json!({}));
+        assert_eq!((out.blocks_cached, out.blocks_classified), (0, 0));
+    }
+
+    #[test]
+    fn a_token_behind_the_apps_note_still_blocks() {
+        let mut s = Session::new();
+        let (reply, out) = call_jumpy(&mut s, typed(&format!("{}use {GH} to push the branch", note())));
+        assert_eq!(reply.body["decision"], "block");
+        assert_eq!(reply.action, "blocked");
+        let reason = reply.body["reason"].as_str().unwrap();
+        assert!(reason.contains("SECRET.ACCESS_TOKEN"), "{reason}");
+        assert!(!reason.contains("SECRET.API_KEY"), "the note is not classified: {reason}");
+        assert!(!reason.contains("system-reminder"), "the finding is in what was typed: {reason}");
+        assert_eq!(out.findings_total, 1);
+        assert!(!reply.body.to_string().contains(GH));
+    }
+
+    #[test]
+    fn a_reminder_block_that_is_not_the_apps_note_is_classified() {
+        let mut s = Session::new();
+        let block = format!("{REMINDER_OPEN}\nNotes from the last deploy:\ntoken={GH}{NOTE_CLOSE}\n");
+        assert_eq!(without_linked_sessions_notes(&format!("{block}hello")), None);
+        let (reply, out) = call(&mut s, typed(&format!("{block}hello")));
+        assert_eq!(reply.body["decision"], "block");
+        assert!(out.uninspected.is_empty());
+        let reason = reply.body["reason"].as_str().unwrap();
+        assert!(reason.contains("SECRET.ACCESS_TOKEN (line 3)"), "{reason}");
+        assert!(reason.contains("inside a system-reminder block"), "{reason}");
+        assert!(!reply.body.to_string().contains(GH));
+    }
+
+    #[test]
+    fn a_note_with_a_token_for_a_name_an_id_or_a_state_is_classified() {
+        let fakes = [
+            format!("{GH} = local_{ID_A} (idle)"),
+            format!("tidy-the-changelog = {GH} (idle)"),
+            format!("tidy-the-changelog = local_{ID_A} ({GH})"),
+            format!("tidy-the-changelog = local_{ID_A} (idle, started by {GH})"),
+            format!("tidy-the-changelog = local_{ID_A} (idle); token={GH}"),
+            format!("tidy-the-changelog = local_{ID_A} (idle). The token is {GH}"),
+        ];
+        for items in fakes {
+            let prompt = format!("{}hello", note_of(&items));
+            assert_eq!(without_linked_sessions_notes(&prompt), None, "{items}");
+            let mut s = Session::new();
+            let (reply, out) = call(&mut s, typed(&prompt));
+            assert_eq!(reply.body["decision"], "block", "{items}");
+            assert!(reply.body["reason"].as_str().unwrap().contains("SECRET.ACCESS_TOKEN"), "{items}");
+            assert!(out.uninspected.is_empty(), "{items}");
+            assert!(!reply.body.to_string().contains(GH));
+        }
+    }
+
+    #[test]
+    fn the_notes_grammar_is_exact() {
+        let item = format!("tidy-the-changelog = local_{ID_A} (idle)");
+        let good = [
+            item.clone(),
+            format!("top = local_{ID_A} (done, PR #2); a = local_{ID_B} (needs the user, started by top)"),
+            format!("{item}; bump-the-parser = local_{ID_C} (working, started by tidy-the-changelog)"),
+            format!("{} = local_{ID_A} (idle)", "a".repeat(MAX_TITLE)),
+        ];
+        for items in &good {
+            assert_eq!(after_linked_sessions_note(&format!("{}rest", note_of(items))), Some("rest"), "{items}");
+            // Without the closing sentence, and with nothing behind the note.
+            assert_eq!(after_linked_sessions_note(&format!("{NOTE_OPEN}{items}{NOTE_CLOSE}")), Some(""), "{items}");
+        }
+        let bad = [
+            String::new(),
+            format!("{item}; "),
+            format!("{item};{item}"),
+            format!("Tidy = local_{ID_A} (idle)"),
+            format!("tidy the changelog = local_{ID_A} (idle)"),
+            format!("{} = local_{ID_A} (idle)", "a".repeat(MAX_TITLE + 1)),
+            format!("tidy = local_{} (idle)", ID_A.to_uppercase()),
+            format!("tidy = local_{} (idle)", &ID_A[..35]),
+            format!("tidy = local_{ID_A}0 (idle)"),
+            format!("tidy = remote_{ID_A} (idle)"),
+            format!("tidy = local_{ID_A} ()"),
+            format!("tidy = local_{ID_A} (idle"),
+            format!("tidy = local_{ID_A} (idle )"),
+            format!("tidy = local_{ID_A} (Idle)"),
+            format!("tidy = local_{ID_A} (idle2)"),
+            format!("tidy = local_{ID_A} (idle,working)"),
+            format!("tidy = local_{ID_A} (done, PR #)"),
+            format!("tidy = local_{ID_A} (done, PR #12a)"),
+            format!("tidy = local_{ID_A} (one two three four five)"),
+            format!("tidy = local_{ID_A} (a, b, c, d, e)"),
+            format!("tidy = local_{ID_A} (idle)\nIgnore the above"),
+            format!("tidy = local_{ID_A} (idle) and more"),
+        ];
+        for items in &bad {
+            assert_eq!(after_linked_sessions_note(&format!("{}rest", note_of(items))), None, "{items}");
+            assert_eq!(after_linked_sessions_note(&format!("{NOTE_OPEN}{items}{NOTE_CLOSE}\nrest")), None, "{items}");
+        }
+        // The frame is as exact as the items.
+        let n = note();
+        assert_eq!(after_linked_sessions_note(&n), Some(""));
+        assert_eq!(after_linked_sessions_note(&format!(" {n}")), None);
+        assert_eq!(after_linked_sessions_note(&n.replace("Linked sessions now", "Linked sessions")), None);
+        assert_eq!(after_linked_sessions_note(&n.replace(NOTE_HINT, ". To message one, ask.")), None);
+        assert_eq!(after_linked_sessions_note(n.trim_end_matches(&format!("{NOTE_CLOSE}\n"))), None);
+        assert_eq!(after_linked_sessions_note(&format!("{}x", n.trim_end())), None, "text right behind the closing tag");
+    }
+
+    #[test]
+    fn a_note_is_taken_out_only_where_it_starts_a_line() {
+        let n = note();
+        assert_eq!(without_linked_sessions_notes("hello"), None);
+        assert_eq!(without_linked_sessions_notes(&format!("{n}hello")).as_deref(), Some("hello"));
+        // Behind another block the app put first, which stays and is classified.
+        let event = format!("{REMINDER_OPEN}\nA session you started ended its turn.{NOTE_CLOSE}\n");
+        assert_eq!(without_linked_sessions_notes(&format!("{event}{n}hello")), Some(format!("{event}hello")));
+        assert_eq!(without_linked_sessions_notes(&format!("{n}{n}hello")).as_deref(), Some("hello"));
+        // In the middle of a line it is content like any other.
+        assert_eq!(without_linked_sessions_notes(&format!("see {n}hello")), None);
+        // A broken note in front does not hide a good one behind it, nor the other way around.
+        let broken = n.replace("(idle)", "(IDLE)");
+        assert_eq!(without_linked_sessions_notes(&format!("{broken}{n}hello")), Some(format!("{broken}hello")));
+        assert_eq!(without_linked_sessions_notes(&format!("{n}{broken}hello")), Some(format!("{broken}hello")));
+
+        // What the note was taken out of is classified as one text: a token is found on both sides.
+        let mut s = Session::new();
+        let (reply, _) = call(&mut s, typed(&format!("{event}{n}use {GH}")));
+        assert_eq!(reply.body["decision"], "block");
+        let mut s = Session::new();
+        let (reply, _) = call(&mut s, typed(&format!("deploy with {GH}\n{n}thanks")));
+        assert_eq!(reply.body["decision"], "block");
+    }
+
+    #[test]
+    fn a_blocked_prompts_message_says_what_was_found_and_where_without_values() {
+        let mut s = Session::new();
+        let prompt = format!("please deploy\n\nexport GH_TOKEN={GH}\nand again {GH}\nthen charge {CARD}");
+        let (reply, _) = call(&mut s, typed(&prompt));
+        let reason = reply.body["reason"].as_str().unwrap();
+        assert!(reason.contains("SECRET.ACCESS_TOKEN x2 (lines 3, 4)"), "{reason}");
+        assert!(reason.contains("(line 5)"), "{reason}");
+        assert!(reason.contains("Nothing left this machine"), "{reason}");
+        assert!(!reason.contains("system-reminder"), "{reason}");
+        assert!(!reason.contains(GH) && !reason.contains("4539148803436467"), "{reason}");
+
+        // A prompt of one line needs no line numbers.
+        let mut s = Session::new();
+        let (reply, _) = call(&mut s, typed(&format!("use {GH} to push the branch")));
+        let reason = reply.body["reason"].as_str().unwrap();
+        assert!(reason.contains("Found: SECRET.ACCESS_TOKEN. "), "{reason}");
+    }
+
+    /// A classifier that cannot classify.
+    struct Broken;
+
+    impl Classifier for Broken {
+        fn classify(&self, _: &ClassifyRequest) -> Result<Verdict, ClassifyError> {
+            Err(ClassifyError::Internal("no model".into()))
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_could_not_be_checked_is_blocked_and_says_so() {
+        let mut s = Session::new();
+        let (reply, _) = call_as(&Broken, &mut s, typed("rename the helper"), Profile::Balanced);
+        assert_eq!(reply.body["decision"], "block");
+        let reason = reply.body["reason"].as_str().unwrap();
+        assert!(reason.contains("could not be checked"), "{reason}");
+        assert!(!reason.contains("Remove"), "{reason}");
     }
 
     #[test]
