@@ -1086,6 +1086,54 @@ mod tests {
         assert!(!reason.contains("Remove"), "{reason}");
     }
 
+    const OWN_NAME: &str = "Jane Doe";
+    const OWN_PATH: &str = r"C:\Users\Jane Doe\.claude\settings.json";
+
+    /// The rules, plus the owner's own values as a model that knows the owner reports them: a
+    /// name and a path in their folder, both with the source `Identity`.
+    struct Owner(RuleClassifier);
+
+    impl Classifier for Owner {
+        fn classify(&self, req: &ClassifyRequest) -> Result<Verdict, ClassifyError> {
+            let mut v = self.0.classify(req)?;
+            // The path first: the name inside it is part of that finding.
+            for (value, label) in [(OWN_PATH, "SECRET.CONNECTION_STRING"), (OWN_NAME, "PII.PERSON_NAME")] {
+                for (start, _) in req.content.match_indices(value) {
+                    let end = start + value.len();
+                    if !v.spans.iter().any(|s| s.start < end && start < s.end) {
+                        v.spans.push(Span { start, end, label: label.into(), score: 1.0, source: SpanSource::Identity });
+                        v.decision = v.decision.max(Decision::Redact);
+                    }
+                }
+            }
+            v.spans.sort_by_key(|s| s.start);
+            Ok(v)
+        }
+    }
+
+    #[test]
+    fn a_prompt_with_only_the_owners_own_values_is_sent_as_typed() {
+        let owner = Owner(RuleClassifier::new());
+        let mut s = Session::new();
+        let prompt = format!("{OWN_NAME} here: open {OWN_PATH} and check the hooks");
+        let (reply, out) = call_as(&owner, &mut s, typed(&prompt), Profile::Balanced);
+        assert_eq!(reply.body, json!({}));
+        assert_eq!(reply.action, "original");
+        assert_eq!(out.findings_total, 2, "they are still findings in the audit row");
+        assert!(out.reasons.iter().any(|r| r.contains("own identity values")), "{:?}", out.reasons);
+
+        // The same behind the app's note, and typed again.
+        let (reply, _) = call_as(&owner, &mut s, typed(&format!("{}{prompt}", note())), Profile::Balanced);
+        assert_eq!(reply.body, json!({}));
+
+        // With anything else in it the prompt is not sent.
+        let (reply, _) = call_as(&owner, &mut s, typed(&format!("{prompt}\nuse {GH}")), Profile::Balanced);
+        assert_eq!(reply.body["decision"], "block");
+        let reason = reply.body["reason"].as_str().unwrap();
+        assert!(reason.contains("SECRET.ACCESS_TOKEN (line 2)"), "{reason}");
+        assert!(!reply.body.to_string().contains(GH));
+    }
+
     #[test]
     fn observing_changes_nothing() {
         let mut s = Session::new();
