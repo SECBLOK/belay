@@ -349,7 +349,8 @@ fn removal_hint(reg: &Registration) -> String {
     };
     match reg.source {
         Source::Settings => format!("`belay router uninstall --agent claude-code --hooks` removes the copy in {}.", reg.place),
-        Source::PolicyUser => policy("HKCU", ""),
+        // Policy keys are usually writable by administrators only, the per-user one included.
+        Source::PolicyUser => policy("HKCU", " (as administrator, if access is denied)"),
         Source::PolicyMachine => policy("HKLM", " as administrator"),
         Source::ManagedFile => format!("The copy in {} is managed settings: whoever manages this machine removes it.", reg.place),
     }
