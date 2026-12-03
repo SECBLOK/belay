@@ -265,6 +265,12 @@ impl OwnPaths {
     /// Whether `text[start..end]` is a path in the owner's folder, or a piece of one: the folder
     /// stands in `text` so that the range starts in it (a tagger stops at a space in a folder
     /// name), and what the range holds beyond the folder is a plain path below it.
+    ///
+    /// Below the folder the path holds no whitespace. The user-path rule lets a folder name
+    /// hold single spaces, so its span runs on through the words behind a path up to the last
+    /// separator on the line ("..\deploy.cmd with password hunter2 on prod/api"), and it takes
+    /// in whatever the tagger found there. Such a span is not the owner's path alone, and a
+    /// path with a spaced folder below the owner's cannot be told from it: both stay findings.
     pub fn covers(&self, text: &str, start: usize, end: usize) -> bool {
         if start >= end || text.get(start..end).is_none() {
             return false;
@@ -286,7 +292,7 @@ impl OwnPaths {
                     return true;
                 }
                 let below = &text[folder_end..end];
-                below.starts_with(is_sep) && !below.contains(|c: char| c.is_control() || NOT_A_PLAIN_PATH.contains(&c))
+                below.starts_with(is_sep) && !below.contains(|c: char| c.is_whitespace() || c.is_control() || NOT_A_PLAIN_PATH.contains(&c))
             })
         })
     }
@@ -402,7 +408,7 @@ mod own_tests {
             r"c:\users\jane doe\AppData\Local\Temp\x.log",
             r"C:\\Users\\Jane Doe\\notes.txt",
             "/c/Users/Jane Doe/.claude/settings.json",
-            "/mnt/c/Users/Jane Doe/src/app (old)/main.rs",
+            "/mnt/c/Users/Jane Doe/src/app-old/main.rs",
         ] {
             assert_eq!(path(&format!("open {file}"), file), SpanSource::Identity, "{file}");
         }
@@ -432,6 +438,16 @@ mod own_tests {
             ("C:/Users/Jane Doe/a.txt\npostgres://u:pw@h/db", "C:/Users/Jane Doe/a.txt\npostgres://u:pw@h/db"),
             // The folder's name and something else, not a path below it.
             (r"C:\Users\Jane Doe and postgres u pw", r"C:\Users\Jane Doe and postgres u pw"),
+            // The path rule's span runs on through the words behind a path to the last separator
+            // on the line, and takes in what the tagger found there.
+            (
+                r"run C:\Users\Jane Doe\deploy.cmd with password hunter2 on prod/api",
+                r"C:\Users\Jane Doe\deploy.cmd with password hunter2 on prod/api",
+            ),
+            (r"run C:\Users\Jane Doe\tool.exe --token abc123", r"C:\Users\Jane Doe\tool.exe --token abc123"),
+            // So a spaced folder below the owner's is not taken either.
+            ("open /mnt/c/Users/Jane Doe/src/app (old)/main.rs", "/mnt/c/Users/Jane Doe/src/app (old)/main.rs"),
+            ("open C:/Users/Jane Doe/a.txt\tC:/x", "C:/Users/Jane Doe/a.txt\tC:/x"),
         ] {
             assert_eq!(path(text, value), SpanSource::Model, "{value}");
         }

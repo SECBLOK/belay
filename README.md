@@ -488,6 +488,9 @@ What hooks do not cover, compared with routed traffic:
 
 - A prompt is blocked, not redacted. A prompt whose only findings are your own
   identity values (your name, paths on this machine) is sent as typed.
+  A path in your own folder counts as yours only when nothing below the
+  folder holds a space: a path with a spaced folder name below it is still
+  held back, because the words behind a path can look like one.
 - Images pasted or attached to a prompt are not given to hooks, so they are
   not inspected. An image the agent opens with a tool is.
 - Content Claude Code adds without a tool call, such as `CLAUDE.md` and memory

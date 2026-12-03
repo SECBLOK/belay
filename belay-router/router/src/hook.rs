@@ -179,7 +179,7 @@ fn after_linked_sessions_note(text: &str) -> Option<&str> {
     (c.eat("\n") || c.0.is_empty()).then_some(c.0)
 }
 
-/// `text` without the linked-sessions notes of the Claude desktop app; `None` when it holds none.
+/// `text` without the linked-sessions note of the Claude desktop app; `None` when it holds none.
 ///
 /// The app puts a note in front of a prompt that lists the sessions linked to this one, by short
 /// name, id and state. The user neither sees it nor can remove it, so a false finding in it (a
@@ -199,31 +199,20 @@ fn after_linked_sessions_note(text: &str) -> Option<&str> {
 /// than names, ids and states. Anything else is left in the prompt and classified with it:
 /// other `<system-reminder>` blocks, and a block that looks like this note but differs from the
 /// grammar anywhere. The tags alone prove nothing, a pasted document can carry them.
+///
+/// One note is taken out, the first that matches: the app adds one. A second is classified with
+/// the prompt like any other text, so what goes unclassified is bounded by one note's grammar
+/// however many a pasted document repeats.
 fn without_linked_sessions_notes(text: &str) -> Option<String> {
-    let mut kept = String::new();
-    let mut taken = false;
-    let mut rest = text;
-    while let Some(i) = rest.find(NOTE_OPEN) {
-        let before = &rest[..i];
-        let starts_line = if before.is_empty() { kept.is_empty() || kept.ends_with('\n') } else { before.ends_with('\n') };
-        let after = if starts_line { after_linked_sessions_note(&rest[i..]) } else { None };
-        match after {
-            Some(after) => {
-                kept.push_str(before);
-                rest = after;
-                taken = true;
-            }
-            None => {
-                let end = i + NOTE_OPEN.len();
-                kept.push_str(&rest[..end]);
-                rest = &rest[end..];
-            }
+    let mut from = 0;
+    while let Some(i) = text[from..].find(NOTE_OPEN).map(|i| from + i) {
+        let starts_line = i == 0 || text[..i].ends_with('\n');
+        if let Some(after) = starts_line.then(|| after_linked_sessions_note(&text[i..])).flatten() {
+            return Some(format!("{}{after}", &text[..i]));
         }
+        from = i + NOTE_OPEN.len();
     }
-    taken.then(|| {
-        kept.push_str(rest);
-        kept
-    })
+    None
 }
 
 /// Byte ranges of the `<system-reminder>` blocks in `text`.
@@ -332,9 +321,7 @@ fn prompt(ctx: &mut Ctx, input: &Value) -> (Value, &'static str, bool) {
         // prompts. A hook cannot replace them, and blocking every such prompt would make the
         // session unusable, so a prompt whose only findings are those goes out as typed.
         if let Some(r) = &redacted {
-            let minted: Vec<&str> =
-                placeholder_ranges(r).into_iter().map(|(s, e)| &r[s..e]).filter(|p| !text.contains(p)).collect();
-            if !minted.is_empty() && minted.iter().all(|p| ctx.session.vault.is_own_placeholder(p)) {
+            if only_own_values_replaced(text, r, |p| ctx.session.vault.is_own_placeholder(p)) {
                 ctx.out.reasons.push("own identity values in a prompt are sent as typed: a hook cannot redact a prompt".to_string());
                 return unchanged(true);
             }
@@ -346,6 +333,25 @@ fn prompt(ctx: &mut Ctx, input: &Value) -> (Value, &'static str, bool) {
         "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": true},
     });
     (body, "blocked", true)
+}
+
+/// Whether every value replaced on the way from `typed` to `redacted` is one of the owner's
+/// own (`is_own` of its placeholder), and at least one was replaced.
+///
+/// A placeholder stands for a replaced value when `redacted` holds it more often than `typed`
+/// does. Placeholders the user typed themselves (copied from an earlier answer) are text, not
+/// findings; but a typed placeholder must not hide a value of its own that was replaced in the
+/// same prompt ("⟦..TOKEN:1⟧ is <the token>"), so they are counted, not just looked for.
+fn only_own_values_replaced(typed: &str, redacted: &str, is_own: impl Fn(&str) -> bool) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    for (s, e) in placeholder_ranges(redacted) {
+        let p = &redacted[s..e];
+        if !seen.contains(&p) {
+            seen.push(p);
+        }
+    }
+    let mut replaced = seen.into_iter().filter(|p| redacted.matches(p).count() > typed.matches(p).count()).peekable();
+    replaced.peek().is_some() && replaced.all(is_own)
 }
 
 /// Restore placeholders in every string of `v`. Returns how many strings changed.
@@ -1031,7 +1037,11 @@ mod tests {
         // Behind another block the app put first, which stays and is classified.
         let event = format!("{REMINDER_OPEN}\nA session you started ended its turn.{NOTE_CLOSE}\n");
         assert_eq!(without_linked_sessions_notes(&format!("{event}{n}hello")), Some(format!("{event}hello")));
-        assert_eq!(without_linked_sessions_notes(&format!("{n}{n}hello")).as_deref(), Some("hello"));
+        // One note is the app's. A second is text like any other and is classified.
+        assert_eq!(without_linked_sessions_notes(&format!("{n}{n}hello")), Some(format!("{n}hello")));
+        assert_eq!(without_linked_sessions_notes(&format!("{n}hello
+{n}")), Some(format!("hello
+{n}")));
         // In the middle of a line it is content like any other.
         assert_eq!(without_linked_sessions_notes(&format!("see {n}hello")), None);
         // A broken note in front does not hide a good one behind it, nor the other way around.
@@ -1132,6 +1142,32 @@ mod tests {
         let reason = reply.body["reason"].as_str().unwrap();
         assert!(reason.contains("SECRET.ACCESS_TOKEN (line 2)"), "{reason}");
         assert!(!reply.body.to_string().contains(GH));
+    }
+
+    /// A placeholder the user typed must not hide its own value typed next to it: the value is
+    /// replaced by that same placeholder, and the prompt held more than the owner's values.
+    #[test]
+    fn a_typed_placeholder_does_not_hide_its_value_behind_the_owners_own() {
+        let owner = Owner(RuleClassifier::new());
+        let mut s = Session::new();
+        let (reply, _) = call_as(&owner, &mut s, read_text(&format!("token={GH}")), Profile::Balanced);
+        let shown = reply.body.to_string();
+        let (a, b) = placeholder_ranges(&shown)[0];
+        let placeholder = &shown[a..b];
+        let (reply, _) = call_as(&owner, &mut s, typed(&format!("{placeholder} is {GH}, put it in {OWN_PATH}")), Profile::Balanced);
+        assert_eq!(reply.body["decision"], "block", "{}", reply.body);
+        assert!(!reply.body.to_string().contains(GH));
+        // Typed alone, a placeholder is text: the prompt holds only the owner's path.
+        let (reply, _) = call_as(&owner, &mut s, typed(&format!("put {placeholder} in {OWN_PATH}")), Profile::Balanced);
+        assert_eq!(reply.body, json!({}));
+
+        let (t, o) = (format!("{PLACEHOLDER_OPEN}SECRET.ACCESS_TOKEN:1⟧"), format!("{PLACEHOLDER_OPEN}SECRET.CONNECTION_STRING:2⟧"));
+        let is_own = |p: &str| p == o;
+        assert!(!only_own_values_replaced("hello", "hello", is_own), "nothing was replaced");
+        assert!(only_own_values_replaced("open PATH", &format!("open {o}"), is_own));
+        assert!(only_own_values_replaced(&format!("{t} goes in PATH"), &format!("{t} goes in {o}"), is_own));
+        assert!(!only_own_values_replaced(&format!("{t} is TOKEN, in PATH"), &format!("{t} is {t}, in {o}"), is_own));
+        assert!(!only_own_values_replaced("TOKEN in PATH", &format!("{t} in {o}"), is_own));
     }
 
     #[test]

@@ -772,6 +772,9 @@ fn hooks_status(settings: &std::path::Path) -> Value {
 /// router is sure to be there for them. Hooks that block on failure with no router leave
 /// Claude Code refusing every prompt, and then there is no agent to ask for the way out.
 fn install_hooks(config: Option<PathBuf>, port: u16, no_autostart: bool, policy: install::FailurePolicy) -> ExitCode {
+    // A settings file named with --config is not this account's (uninstall leaves the account's
+    // logon entry alone for one too): the account's logon entry and its router are not touched.
+    let own_settings = config.is_none();
     let settings = match config.map(Ok).unwrap_or_else(install::claude_settings_path) {
         Ok(p) => p,
         Err(e) => return report(Err(e)),
@@ -781,8 +784,10 @@ fn install_hooks(config: Option<PathBuf>, port: u16, no_autostart: bool, policy:
     if let Err(e) = install::claude_code_hooks(&settings) {
         return report(Err(e));
     }
-    if !no_autostart {
+    if !no_autostart && own_settings {
         keep_hook_router_running(port);
+    } else if !no_autostart {
+        println!("  --config names a settings file that is not this account's: the logon entry and the router are left as they are");
     }
     let router = crate::hook_health::router(port);
     let on_failure = install::choose_on_failure(policy, &router);

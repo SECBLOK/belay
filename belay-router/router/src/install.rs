@@ -330,6 +330,19 @@ impl HookRouter {
         gaps
     }
 
+    /// What has to happen before a router started outside Claude can take the hook port: the
+    /// one started from inside Claude still holds it, and running the command again would find
+    /// that same router. Empty when no such router is there.
+    pub fn end_it_first(&self) -> String {
+        if !(self.listening && self.inside_claude == Some(true)) {
+            return String::new();
+        }
+        match self.pid {
+            Some(pid) => format!("first end the router that was started from inside Claude (process {pid}; quitting Claude ends it too), then "),
+            None => "first end the router that was started from inside Claude (quitting Claude ends it), then ".to_string(),
+        }
+    }
+
     /// A router answers on the hook port, it was not started from inside Claude, and one
     /// starts at logon: hooks that block on failure cannot leave Claude Code locked out.
     pub fn survives(&self) -> bool {
@@ -382,9 +395,11 @@ pub fn hook_install_notes(policy: FailurePolicy, on_failure: OnFailure, router: 
             format!(
                 "Not registered fail closed, because {gaps}: Claude Code would refuse every prompt whenever the router is not there."
             ),
-            "For fail closed, run this command in a terminal outside Claude and without --no-autostart; \
-             or pass --fail-closed to register it regardless."
-                .to_string(),
+            format!(
+                "For fail closed, {}run this command in a terminal outside Claude and without --no-autostart; \
+                 or pass --fail-closed to register it regardless.",
+                router.end_it_first()
+            ),
         ],
     }
 }
@@ -545,6 +560,9 @@ pub struct Hooks {
     pub on_failure: Vec<Option<String>>,
     /// An event holds more than one Belay hook, so a running router is asked more than once.
     pub repeated: bool,
+    /// The Belay hooks do not all post to one address (`url` is the last one's): some of them
+    /// reach another router, or none.
+    pub split: bool,
 }
 
 impl Hooks {
@@ -552,6 +570,7 @@ impl Hooks {
     fn registered(&self, url: &str, on_failure: OnFailure) -> bool {
         self.complete()
             && !self.repeated
+            && !self.split
             && self.url.as_deref() == Some(url)
             && self.on_failure.iter().all(|m| m.as_deref() == Some(on_failure.as_str()))
     }
@@ -605,7 +624,9 @@ fn claude_code_hooks_in(data: &Value) -> Hooks {
         }
         out.repeated |= found.len() > 1;
         for h in found {
-            out.url = h.get("url").and_then(Value::as_str).map(str::to_string);
+            let url = h.get("url").and_then(Value::as_str).map(str::to_string);
+            out.split |= out.url.is_some() && out.url != url;
+            out.url = url;
             // A value that is not a string is not one Claude Code accepts either: keep its JSON text.
             out.on_failure.push(h.get("onFailure").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)));
         }
@@ -1043,6 +1064,37 @@ mod tests {
 
     /// A second Belay hook in one event (an older registration on another port left in place by
     /// hand) is seen, and install puts one back.
+    /// One hook edited to another port: the set is not "registered", and an install repairs it.
+    #[test]
+    fn hooks_that_post_to_different_addresses_are_seen_and_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        install_claude_code_hooks(&p, &hook_url(8788), OnFailure::Continue).unwrap();
+        let moved = std::fs::read_to_string(&p).unwrap().replacen("127.0.0.1:8788", "127.0.0.1:9001", 1);
+        std::fs::write(&p, moved).unwrap();
+        let state = claude_code_hooks(&p).unwrap();
+        assert!(state.split && state.complete());
+        let report = install_claude_code_hooks(&p, &hook_url(8788), OnFailure::Continue).unwrap();
+        assert!(report.changed, "{:?}", report.notes);
+        let state = claude_code_hooks(&p).unwrap();
+        assert!(!state.split && state.port() == Some(8788));
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("9001"));
+    }
+
+    /// Run from inside Claude, the install starts a router that Claude ends. The way to fail
+    /// closed names that router: running the command again outside Claude would find it still.
+    #[test]
+    fn the_way_to_fail_closed_says_to_end_a_router_started_inside_claude() {
+        let inside = HookRouter { listening: true, answers: true, pid: Some(4242), inside_claude: Some(true), autostart: true };
+        let notes = hook_install_notes(FailurePolicy::Auto, OnFailure::Continue, &inside, 8788).join("
+");
+        assert!(notes.contains("first end the router that was started from inside Claude (process 4242"), "{notes}");
+        let none = HookRouter { listening: false, answers: false, pid: None, inside_claude: None, autostart: true };
+        assert_eq!(none.end_it_first(), "");
+        assert!(!hook_install_notes(FailurePolicy::Auto, OnFailure::Continue, &none, 8788).join("
+").contains("first end"));
+    }
+
     #[test]
     fn a_repeated_hook_in_one_file_is_seen_and_replaced() {
         let dir = tempfile::tempdir().unwrap();

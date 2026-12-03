@@ -21,7 +21,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use belay_router::install::{self, FailureMode, HookRouter, Hooks};
 use serde_json::{json, Value};
@@ -134,8 +134,21 @@ pub fn ask(port: u16) -> (bool, Option<Value>) {
     if stream.write_all(request.as_bytes()).is_err() {
         return (true, None);
     }
+    // One deadline for the whole answer: a program that sends a byte now and then must not
+    // hold `router status` or an install for as long as it likes.
+    let deadline = Instant::now() + Duration::from_secs(3);
     let mut reply = Vec::new();
-    let _ = stream.take(64 * 1024).read_to_end(&mut reply);
+    let mut buf = [0u8; 4096];
+    while reply.len() < 64 * 1024 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => reply.extend_from_slice(&buf[..n]),
+        }
+    }
     (true, router_answer(&String::from_utf8_lossy(&reply)))
 }
 
@@ -381,6 +394,13 @@ pub fn status_json(settings: &Result<Hooks, String>, regs: &[Registration], erro
                 reg.place
             ));
         }
+        if reg.hooks.split {
+            warnings.push(format!(
+                "the Belay hooks in {} do not all post to one address: some reach another router, or none.{}",
+                reg.place,
+                if reg.source == Source::Settings { " `belay router install --agent claude-code --hooks` writes them again." } else { " Correct it there." }
+            ));
+        }
         if reg.hooks.repeated {
             warnings.push(format!(
                 "{} holds more than one Belay hook for an event: a running router is asked once for each.",
@@ -390,8 +410,10 @@ pub fn status_json(settings: &Result<Hooks, String>, regs: &[Registration], erro
         if let (true, Some(port), Some(router)) = (reg.hooks.blocks(), port, &router) {
             if !router.survives() {
                 lockout_risk = true;
+                let first = router.end_it_first();
                 let fix = format!(
-                    "`belay router install --agent claude-code --hooks --port {port}`, run in a terminal outside Claude, sets this right. {}",
+                    "`belay router install --agent claude-code --hooks --port {port}`, run in a terminal outside Claude, sets this right{}. {}",
+                    if first.is_empty() { String::new() } else { format!(" ({})", first.trim_end_matches(", then ")) },
                     install::hook_recovery(port)
                 );
                 if router.listening && router.answers {
