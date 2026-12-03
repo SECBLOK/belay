@@ -9,6 +9,8 @@
 //! | `HEAD/GET /api/hello` | — | answered locally (Claude Code warm-up probe) |
 //! | `POST /codex/responses` | ChatGPT backend (ChatGPT login) or `api.openai.com/v1` (API key) | inspect, SSE restore |
 //! | `POST /openai/v1/responses` | `api.openai.com/v1` | inspect, SSE restore |
+//! | `POST /belay/hook` | — | Claude Code hook: inspect a prompt or a tool result (see [`crate::hook`]) |
+//! | `GET /belay/hook` | — | what this router is, for `belay router status` (see [`crate::install::hook_info`]) |
 //! | other `GET`/`HEAD` under `/v1`, `/codex`, `/openai` | matching upstream | byte passthrough |
 //! | anything else | — | 404 (enforcing) / passthrough (observe) |
 
@@ -121,6 +123,7 @@ pub fn app(state: Arc<RouterState>) -> Router {
         .route("/api/hello", any(hello))
         .route("/codex/responses", post(codex_responses))
         .route("/openai/v1/responses", post(openai_responses))
+        .route(crate::hook::PATH, post(hook).get(hook_info))
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn(host_guard))
@@ -163,6 +166,13 @@ async fn hello() -> Response {
     StatusCode::OK.into_response()
 }
 
+/// `GET /belay/hook`: that a Belay router with the hook endpoint listens here, its process id,
+/// and whether it was started from inside a Claude session (it then stops when Claude quits).
+/// `belay router status` and `install --hooks` ask before they call hooks that block safe.
+async fn hook_info() -> Response {
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], crate::install::hook_info().to_string()).into_response()
+}
+
 async fn messages(State(st): State<Arc<RouterState>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     inspect(st, Family::Anthropic, Api::Messages, uri, headers, body).await
 }
@@ -180,6 +190,57 @@ async fn codex_responses(State(st): State<Arc<RouterState>>, uri: Uri, headers: 
 
 async fn openai_responses(State(st): State<Arc<RouterState>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     inspect(st, Family::OpenAi, Api::Responses, uri, headers, body).await
+}
+
+/// A Claude Code hook call (`"type": "http"` hook pointed at [`crate::hook::PATH`]). The body is
+/// the hook's JSON input and the answer is its JSON output. A body that is not JSON, or an
+/// internal error, is answered with an error status: registered with `"onFailure": "block"`,
+/// that stops the prompt or the tool call.
+async fn hook(State(st): State<Arc<RouterState>>, body: Bytes) -> Response {
+    let t0 = Instant::now();
+    let input = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => return (StatusCode::BAD_REQUEST, "Belay router: the hook input is not a JSON object").into_response(),
+    };
+    let sid = input.get("session_id").and_then(Value::as_str).unwrap_or("default").to_string();
+    let session = st.session(&format!("claude-code:{sid}"));
+    let st2 = st.clone();
+    let sid2 = sid.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_used = Instant::now();
+        let mut ctx = Ctx {
+            classifier: &*st2.classifier,
+            session: &mut guard,
+            agent: "claude-code",
+            session_id: &sid2,
+            profile: st2.cfg.profile,
+            hmac_key: &st2.cfg.hmac_key,
+            ocr: st2.ocr.as_deref(),
+            out: Outcome::default(),
+            tools: Default::default(),
+        };
+        let reply = crate::hook::handle(&mut ctx, st2.cfg.restore, &input);
+        (reply, ctx.out)
+    })
+    .await;
+    let (reply, out) = match joined {
+        Ok(r) => r,
+        Err(e) => {
+            let reason = format!("router internal error: {e}");
+            st.audit.record(base_row(&st, Family::Anthropic, crate::hook::PATH, "claude-code", &sid, "block", std::slice::from_ref(&reason)));
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Belay router: {reason}")).into_response();
+        }
+    };
+    if reply.audit {
+        let mut row = outcome_row(&st, Family::Anthropic, crate::hook::PATH, "claude-code", &sid, &out, reply.action, t0);
+        let obj = row.as_object_mut().expect("object");
+        obj.insert("upstream".into(), json!("none"));
+        obj.insert("hook".into(), json!(reply.event));
+        obj.insert("hook_tool".into(), json!(reply.tool));
+        st.audit.record(row);
+    }
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], reply.body.to_string()).into_response()
 }
 
 async fn fallback(

@@ -6,6 +6,7 @@
 //! background router and the logon entry restart this program with the
 //! same arguments.
 
+mod hook_health;
 mod router_autostart;
 mod router_cmd;
 mod router_view;

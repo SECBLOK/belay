@@ -283,6 +283,8 @@ pub struct ModelClassifier {
     pad_id: u32,
     id: String,
     stage0: bool,
+    /// The owner's own folders, for [`super::identity::mark_own`].
+    own_paths: super::identity::OwnPaths,
 }
 
 fn unavailable(e: impl std::fmt::Display) -> ClassifyError {
@@ -425,6 +427,7 @@ impl ModelClassifier {
             pad_id,
             id,
             stage0,
+            own_paths: super::identity::OwnPaths::resolve(),
         })
     }
 
@@ -448,9 +451,18 @@ impl ModelClassifier {
     }
 
     /// Replace the owner identity resolved at load ([`super::identity::Identity::resolve`]);
-    /// an empty identity switches the identity spans off.
+    /// an empty identity switches the identity spans off, and with them the owner's own
+    /// folders ([`super::identity::OwnPaths`]): nothing is then taken for the owner's.
     pub fn set_identity(&mut self, identity: &super::identity::Identity) {
         self.cal.identity = identity.matcher();
+        if identity.is_empty() {
+            self.own_paths = Default::default();
+        }
+    }
+
+    /// Replace the owner's own folders resolved at load ([`super::identity::OwnPaths::resolve`]).
+    pub fn set_own_paths(&mut self, paths: super::identity::OwnPaths) {
+        self.own_paths = paths;
     }
 
     /// Whether owner-identity spans are on.
@@ -621,6 +633,9 @@ impl ModelClassifier {
                 clean.push(s);
             }
         }
+        // The owner's own name and folders are theirs whether the tagger or the identity pass
+        // found them.
+        super::identity::mark_own(req.content, &mut clean, self.cal.identity.as_ref(), &self.own_paths);
         let mut decision = to_decision(&v.decision);
         let mut reasons = v.reasons.clone();
         if req.profile == Profile::Strict && decision != Decision::Block {

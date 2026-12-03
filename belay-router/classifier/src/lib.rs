@@ -109,7 +109,8 @@ impl Decision {
 pub enum SpanSource {
     Rule,
     Model,
-    /// The machine owner's own name / email (belay-1 identity spans). Redacted like any
+    /// The machine owner's own name / email, or a path in their own folder, whether the
+    /// identity pass or the tagger found it (belay-1 identity spans). Redacted like any
     /// person's, but a response path may restore it into local tool calls: it is the owner's
     /// own value, and paths on this machine contain it.
     Identity,

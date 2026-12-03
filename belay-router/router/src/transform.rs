@@ -228,6 +228,11 @@ pub struct ToolCalls {
 }
 
 impl ToolCalls {
+    /// Name the tool whose output is classified next (the hook endpoint knows it directly).
+    pub fn set_current(&mut self, name: Option<String>) {
+        self.current = name;
+    }
+
     fn record(&mut self, call: &Value, id_key: &str, name: Option<&str>) {
         let id = call.get(id_key).and_then(Value::as_str);
         let name = name.or_else(|| call.get("name").and_then(Value::as_str));
@@ -277,7 +282,7 @@ fn kind_tag(kind: Kind) -> &'static str {
 }
 
 /// Byte ranges of placeholders already present in `text`.
-fn placeholder_ranges(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn placeholder_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(i) = text[from..].find(PLACEHOLDER_OPEN) {

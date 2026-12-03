@@ -378,6 +378,128 @@ To get the status line shown above, add this to `~/.claude/settings.json`:
 "statusLine": { "type": "command", "command": "belay router status-line" }
 ```
 
+### Claude Code in the Claude desktop app
+
+The desktop app's Code tab keeps its own API address, so the setting above
+does not reach it. For those sessions Belay registers three Claude Code hooks
+instead. Each one posts to the router on this machine before the model sees
+anything:
+
+```bash
+belay router install --agent claude-code --hooks
+```
+
+| Hook | What the router does |
+|---|---|
+| `PostToolUse` | Classifies every string and image in a tool's result (a file read, command output, a search, an MCP tool). Sensitive values are replaced by the session's placeholders, an image with sensitive text by the text read from it, and a result that blocks by a notice. |
+| `PreToolUse` | Puts the real values back where the agent used a placeholder in a tool's input, under the same restore policy as routed traffic. It does not approve the call: your permission rules still decide. |
+| `UserPromptSubmit` | Blocks a prompt with sensitive content. Claude Code does not let a hook rewrite a prompt, so a prompt cannot be redacted. |
+
+This writes the hooks to `~/.claude/settings.json` (backed up once, your other
+hooks untouched). On Windows it also starts the router and makes it start at
+logon on the port the hooks post to; if the logon entry already starts a
+router on another port, that entry stays and the hooks get one of their own.
+Every Claude Code session on the account then runs the hooks, in the desktop
+app's Code tab and in a terminal. `belay router watch` shows their decisions
+(endpoint `/belay/hook`), and `belay router uninstall --agent claude-code
+--hooks` removes them. A terminal session that has both the router address and
+the hooks is inspected at both points, with the same placeholders. This needs
+Claude Code 2.1.295 or later (tested with 2.1.333).
+
+#### What happens while the router is stopped
+
+Each hook says what Claude Code does when it cannot reach the router
+(`onFailure`):
+
+- **Fail closed** (`"block"`): prompts are not sent and tools do not run. All
+  three hooks are needed for that: a `PostToolUse` hook on its own does not
+  hold a tool's result back, and it is the `PreToolUse` hook that stops the
+  call before it runs.
+- **Fail open** (`"continue"`): prompts and tool results reach the model
+  uninspected until the router is back.
+
+Fail closed with no router means Claude Code refuses every prompt, in every
+session, and you cannot ask it for help with that. So `install --hooks`
+registers the hooks fail closed only when all of this holds:
+
+- a Belay router answers on the hook port,
+- it was not started from inside a Claude session (the desktop app and Claude
+  Code stop what they started when they quit), and
+- a logon entry starts a router on that port.
+
+Otherwise the hooks are registered fail open, and the command says which
+condition failed. The usual way to get fail closed is to run the install
+command in a terminal of your own, outside Claude, without `--no-autostart`.
+
+| Flag | Effect |
+|---|---|
+| `--fail-closed` | Register the hooks fail closed whatever is known about the router. The command warns when no router is sure to be there. |
+| `--fail-open` | Register them fail open. |
+| `--no-autostart` | Do not start the router or change what starts at logon. On its own this now gives fail open unless a router already runs outside Claude and starts at logon. |
+
+On macOS and Linux Belay has no logon autostart yet, so the hooks are fail open
+unless you pass `--fail-closed` and start `belay router serve --background`
+with your login session yourself.
+
+#### If Claude Code refuses every prompt
+
+The message is `connect ECONNREFUSED 127.0.0.1:<port> ... blocking because
+onFailure is "block"`: the hooks are fail closed and no router is running.
+Claude Code cannot help while it is in this state. In a terminal outside
+Claude, either start the router:
+
+```bash
+belay router serve --background              # add --port <port> if the hooks use another port
+```
+
+or remove the hooks, then put them back when the router is running:
+
+```bash
+belay router uninstall --agent claude-code --hooks
+```
+
+Both work with Claude Code open; the next prompt goes through. Do not edit
+`onFailure` by hand: Claude Code accepts only `"block"` and `"continue"`, and
+it ignores a whole settings file that holds any other value, with every hook
+and permission rule in it. Running the install command again rewrites Belay's
+hooks, whatever they held. Install and uninstall read a `settings.json` saved
+with a byte-order mark (Windows PowerShell adds one) and write it without.
+
+`belay router status` shows where things stand:
+
+```text
+claude code hooks: registered in ~/.claude/settings.json (http://127.0.0.1:8788/belay/hook), fail closed (onFailure "block": no router, no prompts and no tools)
+hook router on 127.0.0.1:8788: running (pid 4242), started outside Claude; starts at logon
+```
+
+It prints a warning when the hooks block on failure and the router is not
+running, was started from inside Claude, or does not start at logon; when a
+hook holds an `onFailure` value Claude Code rejects; and when the same hooks
+are registered in more than one place. Besides the settings file it looks at
+Claude Code's policy key (`HKCU` and `HKLM\SOFTWARE\Policies\ClaudeCode`,
+value `Settings`) and the managed settings file. Hooks registered in two of
+those all run, so a running router inspects every prompt and tool result
+twice; the warning names the command that removes each copy. Project settings
+files are not looked at. `belay router status --json` has the same facts under
+`claude_code.hooks` (`on_failure`, `router`, `registrations`, `duplicate`,
+`lockout_risk`, `locked_out`, `warnings`).
+
+What hooks do not cover, compared with routed traffic:
+
+- A prompt is blocked, not redacted. A prompt whose only findings are your own
+  identity values (your name, paths on this machine) is sent as typed.
+  A path in your own folder counts as yours only when nothing below the
+  folder holds a space: a path with a spaced folder name below it is still
+  held back, because the words behind a path can look like one.
+- Images pasted or attached to a prompt are not given to hooks, so they are
+  not inspected. An image the agent opens with a tool is.
+- Content Claude Code adds without a tool call, such as `CLAUDE.md` and memory
+  files, is not seen.
+- A value put back into a tool's input is written to the session's local
+  transcript.
+- The desktop app's Chat tab does not run Claude Code hooks and is not
+  covered. Cowork has not been tested.
+
 ### Codex
 
 ```bash
@@ -412,11 +534,13 @@ model API.
 | `belay router serve` | Run the router in the foreground. |
 | `belay router serve --background` | Start it with no window and return once it listens, or say why it did not start (`--no-wait` returns at once). Logs to `~/.belay/router.log`, moved to `router.log.old` past 1 MB. Does nothing when a router already listens on the port. |
 | `belay router autostart enable` | Windows: start the router at logon with a per-user entry that runs `serve --background`. |
-| `belay router autostart disable` | Stop starting it at logon. A running router keeps running. |
-| `belay router autostart status` | Whether autostart is on, whether a router listens on the default port, and where its log is. |
-| `belay router autostart resume` | Run the logon entry now, if autostart is on. The desktop app runs this when it opens. |
+| `belay router autostart disable` | Stop starting it at logon, the hooks' own entry included. A running router keeps running. Warns when hooks that fail closed are left without a router at the next logon. |
+| `belay router autostart status` | Whether autostart is on (and the hooks' own entry, if there is one), whether a router listens on the default port, and where its log is. |
+| `belay router autostart resume` | Run the logon entries now, if autostart is on. The desktop app runs this when it opens. |
+| `belay router status` | Whether Claude Code and Codex are routed, where Claude Code's hooks are registered and how they fail, the router on the hook port (running, started inside or outside Claude, starts at logon), autostart, and warnings. `--json` for one JSON object. Read-only. |
 | `belay router watch` | Each decision as it happens: decision, mode, labels, where in the request, cached blocks and time (`--last N`, default 10; `--no-follow`; `--brief`). Read from the audit log; no content is shown. |
 | `belay router uninstall --agent claude-code\|codex` | Undo `install` (only what Belay set). Autostart stays on, since another agent may still use the router; `autostart disable` turns it off. |
+| `belay router install --agent claude-code --hooks` | Register the three hooks for sessions the router address does not reach (the Claude desktop app's Code tab). Fail closed only when a router is running outside Claude and starts at logon, otherwise fail open; `--fail-closed` and `--fail-open` choose. `uninstall --agent claude-code --hooks` removes them, with the logon entry that existed only for them, and nothing else. |
 
 ### Modes and options
 
@@ -498,9 +622,11 @@ and never the raw content or credentials.
 >
 > Claude Code sessions inside the Claude desktop app are not routed: the app
 > sets its own `ANTHROPIC_BASE_URL` for them, which wins over
-> `~/.claude/settings.json`. Claude Code started from a terminal is routed,
-> and Belay's hook gate still covers desktop-app sessions. The desktop app's
-> chat is not routed either.
+> `~/.claude/settings.json`. Claude Code started from a terminal is routed.
+> `belay router install --agent claude-code --hooks` covers the desktop app's
+> Code tab with hooks instead, within the limits listed in that section, and
+> Belay's hook gate covers those sessions either way. The desktop app's chat
+> is neither routed nor covered by hooks.
 >
 > Autostart is Windows-only. Classification adds time to each request, most
 > on the first requests of a fresh session; repeated blocks are then answered
