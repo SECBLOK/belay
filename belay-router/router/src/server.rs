@@ -10,6 +10,7 @@
 //! | `POST /codex/responses` | ChatGPT backend (ChatGPT login) or `api.openai.com/v1` (API key) | inspect, SSE restore |
 //! | `POST /openai/v1/responses` | `api.openai.com/v1` | inspect, SSE restore |
 //! | `POST /belay/hook` | — | Claude Code hook: inspect a prompt or a tool result (see [`crate::hook`]) |
+//! | `GET /belay/hook` | — | what this router is, for `belay router status` (see [`crate::install::hook_info`]) |
 //! | other `GET`/`HEAD` under `/v1`, `/codex`, `/openai` | matching upstream | byte passthrough |
 //! | anything else | — | 404 (enforcing) / passthrough (observe) |
 
@@ -122,7 +123,7 @@ pub fn app(state: Arc<RouterState>) -> Router {
         .route("/api/hello", any(hello))
         .route("/codex/responses", post(codex_responses))
         .route("/openai/v1/responses", post(openai_responses))
-        .route(crate::hook::PATH, post(hook))
+        .route(crate::hook::PATH, post(hook).get(hook_info))
         .fallback(fallback)
         .layer(DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn(host_guard))
@@ -163,6 +164,13 @@ async fn host_guard(req: Request, next: Next) -> Response {
 
 async fn hello() -> Response {
     StatusCode::OK.into_response()
+}
+
+/// `GET /belay/hook`: that a Belay router with the hook endpoint listens here, its process id,
+/// and whether it was started from inside a Claude session (it then stops when Claude quits).
+/// `belay router status` and `install --hooks` ask before they call hooks that block safe.
+async fn hook_info() -> Response {
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], crate::install::hook_info().to_string()).into_response()
 }
 
 async fn messages(State(st): State<Arc<RouterState>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {

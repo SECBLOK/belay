@@ -110,8 +110,19 @@ pub enum RouterCmd {
         /// that send every prompt and tool result to the router before the model sees it. For
         /// sessions the router address does not reach (the Claude desktop app's Code tab).
         /// A tool result is redacted like routed traffic; a prompt can only be blocked.
+        /// The hooks stop prompts and tools while the router is down (fail closed) only when
+        /// a router is running outside Claude and one starts at logon; otherwise they are
+        /// registered fail open, and the command says why.
         #[arg(long)]
         hooks: bool,
+        /// With --hooks: register the hooks fail closed whatever is known about the router.
+        /// While no router listens on the port, Claude Code then refuses every prompt.
+        #[arg(long, requires = "hooks", conflicts_with = "fail_open")]
+        fail_closed: bool,
+        /// With --hooks: register the hooks fail open. While the router is stopped, prompts
+        /// and tool results reach the model uninspected.
+        #[arg(long, requires = "hooks")]
+        fail_open: bool,
     },
     /// Start the router at logon (Windows: a per-user entry that runs
     /// `belay router serve --background`), or stop doing so.
@@ -642,12 +653,16 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
                 }
             }
         }
-        RouterCmd::Install { agent, port, config, force, no_autostart, hooks } => {
+        RouterCmd::Install { agent, port, config, force, no_autostart, hooks, fail_closed, fail_open } => {
             let result = match Agent::from(agent) {
-                Agent::ClaudeCode if hooks => config
-                    .map(Ok)
-                    .unwrap_or_else(install::claude_settings_path)
-                    .and_then(|p| install::install_claude_code_hooks(&p, &install::hook_url(port))),
+                Agent::ClaudeCode if hooks => {
+                    let policy = match (fail_closed, fail_open) {
+                        (true, _) => install::FailurePolicy::FailClosed,
+                        (_, true) => install::FailurePolicy::FailOpen,
+                        _ => install::FailurePolicy::Auto,
+                    };
+                    return install_hooks(config, port, no_autostart, policy);
+                }
                 Agent::Codex if hooks => Err("--hooks is for --agent claude-code".to_string()),
                 Agent::ClaudeCode => config
                     .map(Ok)
@@ -672,12 +687,14 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
         }
         RouterCmd::Status { json } => {
             let claude = install::claude_settings_path().and_then(|p| install::claude_code_routing(&p));
-            let hooks = install::claude_settings_path().and_then(|p| install::claude_code_hooks(&p)).unwrap_or_default();
             let codex = install::codex_config_path().and_then(|p| install::codex_routed(&p));
             let autostart = matches!(crate::router_autostart::current(), Ok(Some(_)));
             let port = routed_port(claude.as_ref().ok());
             let mut v = status_json(claude, codex, autostart, crate::router_autostart::listening(port));
-            v["claude_code"]["hooks"] = hooks_json(&hooks);
+            v["claude_code"]["hooks"] = match install::claude_settings_path() {
+                Ok(p) => hooks_status(&p),
+                Err(e) => crate::hook_health::status_json(&Err(e.clone()), &[], &[e], &crate::hook_health::router),
+            };
             if json {
                 println!("{v}");
             } else {
@@ -690,6 +707,7 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
             ExitCode::SUCCESS
         }
         RouterCmd::Uninstall { agent, config, hooks } => {
+            let own_settings = config.is_none();
             let result = match Agent::from(agent) {
                 Agent::ClaudeCode if hooks => config
                     .map(Ok)
@@ -705,7 +723,26 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
                     .unwrap_or_else(install::codex_config_path)
                     .and_then(|p| install::uninstall_codex(&p)),
             };
+            let removed_hooks = hooks && result.as_ref().is_ok_and(|r| r.changed);
+            let settings = result.as_ref().ok().map(|r| r.path.clone());
             let code = report(result);
+            if let (true, Some(settings)) = (hooks, settings) {
+                // The same hooks registered somewhere else still run.
+                let (regs, _) = crate::hook_health::registrations(&settings);
+                for reg in regs.iter().filter(|r| r.source != crate::hook_health::Source::Settings) {
+                    println!(
+                        "  Belay's hooks are {} registered in {}: `belay router status` says how to remove that copy",
+                        if removed_hooks { "still" } else { "also" },
+                        reg.place
+                    );
+                }
+                // The logon entry that existed only for the hooks goes with them, unless hooks
+                // registered elsewhere still post to its port. A settings file named with
+                // --config is not this account's, so the account's logon entry stays.
+                if own_settings {
+                    remove_hooks_logon_entry(&regs);
+                }
+            }
             if let Ok(Some(_)) = crate::router_autostart::current() {
                 println!("  the router still starts at logon (other agents may use it); `belay router autostart disable` stops that");
             }
@@ -723,9 +760,86 @@ fn routed_port(claude: Option<&install::Routing>) -> u16 {
         .unwrap_or(belay_router::DEFAULT_PORT)
 }
 
-/// The `claude_code.hooks` part of `router status --json`.
-fn hooks_json(h: &install::Hooks) -> Value {
-    serde_json::json!({ "registered": h.complete(), "url": h.url, "missing": h.missing })
+/// The `claude_code.hooks` part of `router status --json`: what `settings` and the places
+/// Claude Code reads managed settings from register, and the router on the port they post to.
+fn hooks_status(settings: &std::path::Path) -> Value {
+    let own = install::claude_code_hooks(settings);
+    let (regs, errors) = crate::hook_health::registrations(settings);
+    crate::hook_health::status_json(&own, &regs, &errors, &crate::hook_health::router)
+}
+
+/// `router install --agent claude-code --hooks`: register the hooks, fail closed only when a
+/// router is sure to be there for them. Hooks that block on failure with no router leave
+/// Claude Code refusing every prompt, and then there is no agent to ask for the way out.
+fn install_hooks(config: Option<PathBuf>, port: u16, no_autostart: bool, policy: install::FailurePolicy) -> ExitCode {
+    let settings = match config.map(Ok).unwrap_or_else(install::claude_settings_path) {
+        Ok(p) => p,
+        Err(e) => return report(Err(e)),
+    };
+    // Read the file before anything is changed for it: one Belay cannot read is left alone,
+    // and so are autostart and the router.
+    if let Err(e) = install::claude_code_hooks(&settings) {
+        return report(Err(e));
+    }
+    if !no_autostart {
+        keep_hook_router_running(port);
+    }
+    let router = crate::hook_health::router(port);
+    let on_failure = install::choose_on_failure(policy, &router);
+    let result = install::install_claude_code_hooks(&settings, &install::hook_url(port), on_failure);
+    let installed = result.is_ok();
+    let code = report(result);
+    if installed {
+        for note in install::hook_install_notes(policy, on_failure, &router, port) {
+            println!("  {note}");
+        }
+        let (regs, _) = crate::hook_health::registrations(&settings);
+        for reg in regs.iter().filter(|r| r.source != crate::hook_health::Source::Settings) {
+            println!(
+                "  Belay's hooks are also registered in {}, and every registration runs. `belay router status` says how to remove one copy.",
+                reg.place
+            );
+        }
+    }
+    code
+}
+
+/// After `uninstall --hooks`: remove the hooks' own logon entry, unless one of the remaining
+/// registrations still posts to the port it serves (hooks that block would be left without a
+/// router at the next logon).
+fn remove_hooks_logon_entry(remaining: &[crate::hook_health::Registration]) {
+    use crate::router_autostart as auto;
+    let Ok(Some(cmd)) = auto::current_hooks() else { return };
+    let port = auto::command_port(&cmd);
+    if let Some(reg) = remaining.iter().find(|r| port.is_some() && r.hooks.port() == port) {
+        println!("  the hooks' own logon entry stays: the hooks in {} post to its port", reg.place);
+        return;
+    }
+    match auto::disable_hooks() {
+        Ok(true) => println!("  the hooks' own logon entry is removed (a router that is running keeps running)"),
+        Ok(false) => {}
+        Err(e) => eprintln!("belay router: {e}"),
+    }
+}
+
+/// Before `install --hooks` decides the failure mode: make sure a router starts on the hook
+/// port at logon and is running now. Failures are reported, not fatal: the hooks are then
+/// registered fail open.
+fn keep_hook_router_running(port: u16) {
+    if !cfg!(windows) {
+        println!("  no logon autostart on this platform: start `belay router serve --background --port {port}` with your login session");
+        return;
+    }
+    match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| crate::router_autostart::enable_for_hooks(&exe, port)) {
+        Ok(msg) => println!("  {msg}"),
+        Err(e) => eprintln!("belay router: autostart not set: {e}"),
+    }
+    if crate::router_autostart::listening(port) {
+        println!("  already listening on 127.0.0.1:{port}");
+    } else {
+        let args = ["router", "serve", "--port", &port.to_string()].map(std::ffi::OsString::from).to_vec();
+        let _ = crate::router_autostart::serve_in_background(port, args, true, &user_belay_dir());
+    }
 }
 
 /// `router status --json`: one object the desktop app's routing switch reads.
@@ -770,14 +884,8 @@ fn print_status(v: &Value) {
         }
     };
     agent("claude code", &v["claude_code"]);
-    let hooks = &v["claude_code"]["hooks"];
-    match (hooks["url"].as_str(), hooks["registered"] == true) {
-        (Some(url), true) => println!("claude code hooks: registered ({url})"),
-        (Some(_), false) => println!(
-            "claude code hooks: incomplete, missing {} (run `belay router install --agent claude-code --hooks`)",
-            hooks["missing"].as_array().map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default()
-        ),
-        (None, _) => println!("claude code hooks: not registered"),
+    for line in crate::hook_health::status_lines(&v["claude_code"]["hooks"]) {
+        println!("{line}");
     }
     agent("codex", &v["codex"]);
     let autostart = match (v["autostart_supported"] == true, v["autostart"] == true) {
@@ -830,6 +938,15 @@ fn run_autostart(action: AutostartAction) -> ExitCode {
         AutostartAction::Disable => match auto::disable() {
             Ok(was_on) => {
                 println!("{}", if was_on { "autostart off" } else { "autostart was already off" });
+                // Hooks that block on failure depended on it: say so now, not after the next logon.
+                if let Ok(settings) = install::claude_settings_path() {
+                    let status = hooks_status(&settings);
+                    for w in status["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if status["lockout_risk"] == true {
+                            println!("  WARNING: {w}");
+                        }
+                    }
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -845,6 +962,9 @@ fn run_autostart(action: AutostartAction) -> ExitCode {
                     eprintln!("belay router: {e}");
                     return ExitCode::FAILURE;
                 }
+            }
+            if let Ok(Some(cmd)) = auto::current_hooks() {
+                println!("autostart on for Claude Code's hooks: {cmd}");
             }
             let port = belay_router::DEFAULT_PORT;
             println!(

@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 /// The per-user registry key Windows runs at logon, and Belay's value in it.
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE: &str = "BelayRouter";
+/// A second value, for the router Claude Code's hooks post to when [`RUN_VALUE`] starts one on
+/// another port. Hooks that block on failure need a router on their port after every logon;
+/// the routed agents need theirs, and one value holds one command.
+pub const RUN_VALUE_HOOKS: &str = "BelayRouterHooks";
 
 /// How long `serve --background` waits for the router to listen (loading
 /// belay-1 onto a GPU takes a few seconds).
@@ -31,6 +35,29 @@ pub fn logon_command(exe: &Path, port: u16) -> String {
         cmd.push_str(&format!(" --port {port}"));
     }
     cmd
+}
+
+/// The port a logon command starts the router on. `None`: not a command that starts one.
+pub fn command_port(cmd: &str) -> Option<u16> {
+    let (_, args) = split_command(cmd)?;
+    let words: Vec<&str> = args.split_whitespace().collect();
+    if !words.windows(2).any(|w| w == ["router", "serve"]) {
+        return None;
+    }
+    let mut port = belay_router::DEFAULT_PORT;
+    for (i, w) in words.iter().enumerate() {
+        if *w == "--port" {
+            port = words.get(i + 1)?.parse().ok()?;
+        } else if let Some(v) = w.strip_prefix("--port=") {
+            port = v.parse().ok()?;
+        }
+    }
+    Some(port)
+}
+
+/// Whether a logon command starts a router on `port` with a program that is still there.
+fn command_serves(cmd: &str, port: u16) -> bool {
+    command_port(cmd) == Some(port) && split_command(cmd).is_some_and(|(exe, _)| exe.is_file())
 }
 
 /// Whether something listens on 127.0.0.1:`port`.
@@ -157,10 +184,18 @@ pub fn split_command(cmd: &str) -> Option<(PathBuf, &str)> {
 /// runs `serve --background`, which does nothing when a router already
 /// listens. Runs the command exactly as Windows would at logon.
 pub fn resume() -> Result<String, String> {
-    let Some(cmd) = current()? else {
+    let entries: Vec<String> = [current()?, current_hooks()?].into_iter().flatten().collect();
+    if entries.is_empty() {
         return Ok("autostart off: not starting the router".into());
-    };
-    let (exe, args) = split_command(&cmd).ok_or_else(|| format!("cannot read the logon entry: {cmd}"))?;
+    }
+    for cmd in &entries {
+        run_entry(cmd)?;
+    }
+    Ok(format!("ran the logon entry: {}", entries.join("; ")))
+}
+
+fn run_entry(cmd: &str) -> Result<(), String> {
+    let (exe, args) = split_command(cmd).ok_or_else(|| format!("cannot read the logon entry: {cmd}"))?;
     let mut command = std::process::Command::new(&exe);
     command
         .stdin(std::process::Stdio::null())
@@ -175,7 +210,7 @@ pub fn resume() -> Result<String, String> {
     #[cfg(not(windows))]
     command.args(args.split_whitespace());
     command.spawn().map_err(|e| format!("cannot run the logon entry ({cmd}): {e}"))?;
-    Ok(format!("ran the logon entry: {cmd}"))
+    Ok(())
 }
 
 /// Turn autostart on for `exe` on `port`. Returns a line to show the user.
@@ -183,7 +218,7 @@ pub fn enable(exe: &Path, port: u16) -> Result<String, String> {
     enable_at(RUN_KEY, exe, port)
 }
 
-/// Turn autostart off. Returns whether it was on.
+/// Turn autostart off, the hooks' entry included. Returns whether it was on.
 pub fn disable() -> Result<bool, String> {
     disable_at(RUN_KEY)
 }
@@ -193,6 +228,52 @@ pub fn current() -> Result<Option<String>, String> {
     current_at(RUN_KEY)
 }
 
+/// The command the hooks' own logon entry runs, if there is one.
+pub fn current_hooks() -> Result<Option<String>, String> {
+    value_at(RUN_KEY, RUN_VALUE_HOOKS)
+}
+
+/// Whether a logon entry starts a router on `port`.
+pub fn serves(port: u16) -> bool {
+    serves_at(RUN_KEY, port)
+}
+
+fn serves_at(key: &str, port: u16) -> bool {
+    [RUN_VALUE, RUN_VALUE_HOOKS]
+        .iter()
+        .any(|name| value_at(key, name).ok().flatten().is_some_and(|cmd| command_serves(&cmd, port)))
+}
+
+/// Make sure a router starts at logon on the port Claude Code's hooks post to. The main entry
+/// is used when it is free or already on that port. When it starts a router on another port
+/// (routed agents depend on that one) it is left as it is and the hooks get an entry of their
+/// own. Returns a line to show the user.
+pub fn enable_for_hooks(exe: &Path, port: u16) -> Result<String, String> {
+    enable_for_hooks_at(RUN_KEY, exe, port)
+}
+
+/// Remove the hooks' own logon entry (`uninstall --hooks`). Returns whether there was one.
+pub fn disable_hooks() -> Result<bool, String> {
+    remove_at(RUN_KEY, RUN_VALUE_HOOKS)
+}
+
+fn enable_for_hooks_at(key: &str, exe: &Path, port: u16) -> Result<String, String> {
+    match current_at(key)?.as_deref().and_then(command_port) {
+        Some(other) if other != port => {
+            let cmd = logon_command(exe, port);
+            set_at(key, RUN_VALUE_HOOKS, &cmd)?;
+            Ok(format!(
+                "autostart on for the hooks: a router starts on port {port} at logon ({cmd}); the entry for port {other} is unchanged"
+            ))
+        }
+        _ => {
+            let msg = enable_at(key, exe, port)?;
+            remove_at(key, RUN_VALUE_HOOKS)?;
+            Ok(msg)
+        }
+    }
+}
+
 #[cfg(windows)]
 fn enable_at(key: &str, exe: &Path, port: u16) -> Result<String, String> {
     let cmd = logon_command(exe, port);
@@ -200,14 +281,29 @@ fn enable_at(key: &str, exe: &Path, port: u16) -> Result<String, String> {
     Ok(format!("autostart on: the router starts at logon ({cmd})"))
 }
 
-#[cfg(windows)]
 fn disable_at(key: &str) -> Result<bool, String> {
-    reg::delete(key, RUN_VALUE)
+    let main = remove_at(key, RUN_VALUE)?;
+    let hooks = remove_at(key, RUN_VALUE_HOOKS)?;
+    Ok(main || hooks)
+}
+
+fn current_at(key: &str) -> Result<Option<String>, String> {
+    value_at(key, RUN_VALUE)
 }
 
 #[cfg(windows)]
-fn current_at(key: &str) -> Result<Option<String>, String> {
-    reg::get(key, RUN_VALUE)
+fn value_at(key: &str, name: &str) -> Result<Option<String>, String> {
+    reg::get(key, name)
+}
+
+#[cfg(windows)]
+fn set_at(key: &str, name: &str, data: &str) -> Result<(), String> {
+    reg::set(key, name, data)
+}
+
+#[cfg(windows)]
+fn remove_at(key: &str, name: &str) -> Result<bool, String> {
+    reg::delete(key, name)
 }
 
 #[cfg(not(windows))]
@@ -216,21 +312,26 @@ fn enable_at(_key: &str, _exe: &Path, _port: u16) -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
-fn disable_at(_key: &str) -> Result<bool, String> {
-    Ok(false)
-}
-
-#[cfg(not(windows))]
-fn current_at(_key: &str) -> Result<Option<String>, String> {
+fn value_at(_key: &str, _name: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// Minimal per-user (HKEY_CURRENT_USER) string values.
+#[cfg(not(windows))]
+fn set_at(_key: &str, _name: &str, _data: &str) -> Result<(), String> {
+    Err("autostart is Windows-only for now; start `belay router serve --background` from your login session".into())
+}
+
+#[cfg(not(windows))]
+fn remove_at(_key: &str, _name: &str) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// Minimal per-user (HKEY_CURRENT_USER) string values, and reading one from HKEY_LOCAL_MACHINE.
 #[cfg(windows)]
-mod reg {
+pub(crate) mod reg {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -252,26 +353,31 @@ mod reg {
     }
 
     pub fn get(key: &str, name: &str) -> Result<Option<String>, String> {
+        get_in(HKEY_CURRENT_USER, "HKCU", key, name)
+    }
+
+    /// A string value under HKEY_LOCAL_MACHINE (read-only use: machine policy).
+    pub fn get_machine(key: &str, name: &str) -> Result<Option<String>, String> {
+        get_in(HKEY_LOCAL_MACHINE, "HKLM", key, name)
+    }
+
+    fn get_in(root: HKEY, root_name: &str, key: &str, name: &str) -> Result<Option<String>, String> {
         let (k, n) = (wide(key), wide(name));
         let mut len: u32 = 0;
         // SAFETY: a size query (null data pointer) with valid NUL-terminated names.
-        let rc = unsafe {
-            RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut len)
-        };
+        let rc = unsafe { RegGetValueW(root, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut len) };
         if rc == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
         if rc != ERROR_SUCCESS {
-            return Err(format!("cannot read HKCU\\{key}\\{name} (error {rc})"));
+            return Err(format!("cannot read {root_name}\\{key}\\{name} (error {rc})"));
         }
         let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
         let mut len = (buf.len() * 2) as u32;
         // SAFETY: `buf` holds `len` bytes, as the call is told.
-        let rc = unsafe {
-            RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len)
-        };
+        let rc = unsafe { RegGetValueW(root, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
         if rc != ERROR_SUCCESS {
-            return Err(format!("cannot read HKCU\\{key}\\{name} (error {rc})"));
+            return Err(format!("cannot read {root_name}\\{key}\\{name} (error {rc})"));
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Ok(Some(String::from_utf16_lossy(&buf[..end])))
@@ -344,6 +450,65 @@ mod tests {
         assert!(listening(port));
         drop(l);
         assert!(!listening(port));
+    }
+
+    #[test]
+    fn a_logon_command_names_the_port_it_serves() {
+        let exe = Path::new(r"E:\Program Files\Belay\belay-router.exe");
+        assert_eq!(command_port(&logon_command(exe, belay_router::DEFAULT_PORT)), Some(belay_router::DEFAULT_PORT));
+        assert_eq!(command_port(&logon_command(exe, 8790)), Some(8790));
+        assert_eq!(command_port(r"C:\b\belay.exe router serve --port=9001 --observe"), Some(9001));
+        assert_eq!(command_port(r"C:\b\belay.exe router serve --port"), None, "a port flag with no port");
+        assert_eq!(command_port(r"C:\b\belay.exe router serve --port x"), None);
+        assert_eq!(command_port(r"C:\b\other.exe --port 8790"), None, "not a command that starts a router");
+        assert_eq!(command_port(""), None);
+        // A logon entry counts only while its program is still there.
+        let here = std::env::current_exe().unwrap();
+        assert!(command_serves(&logon_command(&here, 8790), 8790));
+        assert!(!command_serves(&logon_command(&here, 8790), 8788));
+        assert!(!command_serves(&logon_command(Path::new(r"C:\gone\belay-router.exe"), 8790), 8790));
+    }
+
+    /// What was missing on 3 Dec 2026: the logon entry started a router for the routed agents
+    /// on one port, and nothing started one on the port the hooks post to. The hooks get an
+    /// entry of their own, and the first one is not touched. A throwaway key, never `Run`.
+    #[cfg(windows)]
+    #[test]
+    fn the_hooks_get_their_own_logon_entry_when_the_main_one_serves_another_port() {
+        let key = format!(r"Software\Belay\autostart-hooks-test-{}", std::process::id());
+        let exe = std::env::current_exe().unwrap();
+        assert!(!serves_at(&key, 8790));
+
+        // No entry yet: the main one is used.
+        let msg = enable_for_hooks_at(&key, &exe, 8790).unwrap();
+        assert!(msg.contains("--port 8790"), "{msg}");
+        assert_eq!(current_at(&key).unwrap(), Some(logon_command(&exe, 8790)));
+        assert_eq!(value_at(&key, RUN_VALUE_HOOKS).unwrap(), None);
+        assert!(serves_at(&key, 8790));
+
+        // The main entry serves the routed agents on another port: it stays, and a second is added.
+        let gateway = logon_command(&exe, 8788);
+        set_at(&key, RUN_VALUE, &gateway).unwrap();
+        assert!(!serves_at(&key, 8790));
+        let msg = enable_for_hooks_at(&key, &exe, 8790).unwrap();
+        assert!(msg.contains("port 8790") && msg.contains("8788 is unchanged"), "{msg}");
+        assert_eq!(current_at(&key).unwrap(), Some(gateway.clone()));
+        assert_eq!(value_at(&key, RUN_VALUE_HOOKS).unwrap(), Some(logon_command(&exe, 8790)));
+        assert!(serves_at(&key, 8790) && serves_at(&key, 8788));
+
+        // Hooks moved to the main entry's port: the second entry is not needed any more.
+        enable_for_hooks_at(&key, &exe, 8788).unwrap();
+        assert_eq!(value_at(&key, RUN_VALUE_HOOKS).unwrap(), None);
+        assert!(!serves_at(&key, 8790));
+
+        // `uninstall --hooks` removes only the hooks' entry; `autostart disable` removes both.
+        set_at(&key, RUN_VALUE_HOOKS, &logon_command(&exe, 8790)).unwrap();
+        assert!(remove_at(&key, RUN_VALUE_HOOKS).unwrap());
+        assert_eq!(current_at(&key).unwrap(), Some(logon_command(&exe, 8788)));
+        set_at(&key, RUN_VALUE_HOOKS, &logon_command(&exe, 8790)).unwrap();
+        assert!(disable_at(&key).unwrap());
+        assert!(!serves_at(&key, 8788) && !serves_at(&key, 8790));
+        reg::delete_key(&key);
     }
 
     /// Round trip through a throwaway key: never the real `Run` key.

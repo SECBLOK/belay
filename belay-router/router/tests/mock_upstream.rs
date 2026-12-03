@@ -593,6 +593,14 @@ async fn claude_code_hooks_are_answered_locally_with_the_sessions_placeholders()
     let r = h.http.post(format!("{}/belay/hook", h.router)).body("not json").send().await.unwrap();
     assert_eq!(r.status(), 400);
 
+    // `GET` on the same path says what listens here; it is not a hook call and is not audited.
+    let r = h.http.get(format!("{}/belay/hook", h.router)).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let info: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+    assert_eq!((&info["service"], &info["hook"]), (&json!("belay-router"), &json!(true)));
+    assert_eq!(info["pid"], std::process::id());
+    assert!(info["inside_claude"].is_boolean());
+
     let rows = h.audit.rows.lock().unwrap().clone();
     let hooks: Vec<&Value> = rows.iter().filter(|r| r["endpoint"] == "/belay/hook").collect();
     assert_eq!(hooks.len(), 3);
