@@ -19,9 +19,9 @@ with the same arguments. The belay-1 weights are published separately, in
 
 | Path | What it is |
 |---|---|
-| `router/` | `belay-router` library: the proxy server, request transforms, the placeholder vault, agent setup (`install.rs`), model download (`model_store.rs`) |
+| `router/` | `belay-router` library: the proxy server, request transforms, the placeholder vault, agent setup (`install.rs`), machine-wide routing (`machine.rs`: the rules for Claude Code's managed settings, behind a trait so tests run against a fake), model download (`model_store.rs`) |
 | `classifier/` | `belay-classifier` library: the rules classifier and the belay-1 model classifier (`classifier-onnx` feature) |
-| `src/` | the `belay-router` program: `router ...` and `model ...` commands, autostart, `watch` and `status-line` views |
+| `src/` | the `belay-router` program: `router ...` and `model ...` commands, autostart, the router's supervisor (`supervise.rs`), `router protect` / `recover` / `start` (`protect.rs`), `watch` and `status-line` views |
 
 ## Build
 

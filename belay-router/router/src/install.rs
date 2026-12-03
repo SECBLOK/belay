@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use toml_edit::{value, DocumentMut, Item, Table};
 
 pub const BACKUP_SUFFIX: &str = "belay-router-backup";
-const CLAUDE_MARKER: &str = "BELAY_ROUTER_URL";
+pub(crate) const CLAUDE_MARKER: &str = "BELAY_ROUTER_URL";
 const CODEX_PROVIDER_ID: &str = "belay";
 const CODEX_STATE_FILE: &str = "belay-router.json";
 
@@ -86,7 +86,7 @@ pub fn hook_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}{}", crate::hook::PATH)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
@@ -437,6 +437,16 @@ fn belay_hook_group(event: &str, url: &str, timeout: u64, on_failure: OnFailure)
     } else {
         json!({"matcher": "*", "hooks": [hook]})
     }
+}
+
+/// The `hooks` object that holds Belay's three hooks and nothing else (the machine-wide
+/// drop-in, [`crate::machine`]).
+pub(crate) fn belay_hooks_object(url: &str, on_failure: OnFailure) -> Value {
+    let mut hooks = serde_json::Map::new();
+    for (event, timeout) in HOOK_EVENTS {
+        hooks.insert((*event).to_string(), json!([belay_hook_group(event, url, *timeout, on_failure)]));
+    }
+    Value::Object(hooks)
 }
 
 /// Remove Belay's hooks from one event's list. Other hooks in the same group are kept.

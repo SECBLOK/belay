@@ -82,11 +82,25 @@ export const setBootStart = (enabled: boolean): Promise<{ ok: boolean; pending: 
   invoke("set_boot_start", { enabled });
 
 // "Route Claude Code through Belay" switch. get runs `belay router status
-// --json` (read-only); set runs `belay router install|uninstall --agent
-// claude-code` as the signed-in user and resolves to the new state, or
-// rejects with belay's error (e.g. another ANTHROPIC_BASE_URL is set).
+// --json` (read-only). Where the switch is machine-wide (`machine`, Windows) set
+// runs `belay router protect enable|disable` behind the elevation prompt and
+// rejects when that is declined; elsewhere it runs `belay router
+// install|uninstall --agent claude-code` as the signed-in user. Either way it
+// resolves to the new state, or rejects with belay's error (e.g. another
+// ANTHROPIC_BASE_URL is set).
 export interface RouterSetup {
   supported: boolean;
+  /** What the switch shows. Machine-wide: the administrator's switch, on also while nothing is routed yet. */
+  on?: boolean;
+  /** The switch is machine-wide: for every account, and changing it needs an administrator. */
+  machine?: boolean;
+  /** Machine-wide switch: "on", "paused" (an administrator ran `belay router recover`), "off", or null (never set). */
+  switch?: "on" | "paused" | "off" | null;
+  /** Machine-wide settings: "armed" (routing), "pending" (written, not routing yet), "absent", "damaged". */
+  state?: "armed" | "pending" | "absent" | "damaged" | null;
+  routed_by?: "machine" | "settings" | null;
+  /** What `belay router status` says is wrong with machine-wide routing, each with what to do. */
+  problems?: string[];
   routed?: boolean;
   other_base_url?: string | null;
   error?: string | null;
@@ -98,6 +112,8 @@ export interface RouterSetup {
 export const getRouterSetup = (): Promise<RouterSetup> => invoke("get_router_setup");
 export const setRouterSetup = (enabled: boolean): Promise<RouterSetup> =>
   invoke("set_router_setup", { enabled });
+// `belay router start` as the signed-in user: brings a stopped router back. No rights needed.
+export const startRouter = (): Promise<RouterSetup> => invoke("start_router");
 
 // A hung `invoke` (e.g. the daemon accepted the connection but never replies —
 // `uds::request` has no read timeout) must NOT leave the UI spinning forever.

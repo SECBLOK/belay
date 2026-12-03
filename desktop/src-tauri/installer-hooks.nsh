@@ -40,6 +40,52 @@
   CreateDirectory "$0\Belay"
   nsExec::Exec 'icacls "$0\Belay" /grant "*S-1-5-11:(OI)(CI)M"'
   Pop $1
+  ; Machine-wide routing ("Route Claude Code through Belay"), on by default: Claude Code's
+  ; managed settings, the router's start entry for every account, and the switch. An
+  ; administrator's earlier "off" is kept (--default), so is an earlier port. Nothing written
+  ; here can stop a prompt: the settings are made binding by the service, and only once a
+  ; router answers. Before the service starts, so it finds the switch set.
+  nsExec::Exec '"$INSTDIR\belay-router.exe" router protect enable --default'
+  Pop $1
   nsExec::Exec '"$INSTDIR\belay.exe" install-service --enable --wait-socket 0 --repoint-hook false --exec-path "$INSTDIR\belay.exe"'
   Pop $1
+  ; Start the supervised router now, as the signed-in account (never elevated): what the
+  ; start entry does at every sign-in. Without this a fresh install would not be routed
+  ; until the app is opened or the account signs in again.
+  nsis_tauri_utils::RunAsUser "$INSTDIR\belay-router.exe" "router supervise --background"
+!macroend
+
+; NSIS_HOOK_PREUNINSTALL runs before the uninstaller removes the app files, while the
+; programs that undo the install are still there. An update runs the uninstaller too
+; (/UPDATE): then everything stays, and the new installer's hooks above take over.
+;
+; Order matters. Machine-wide routing goes first: once Claude Code's managed settings file
+; is gone, Claude Code is not pointed at a router that is about to be removed. Then what
+; this account's own settings hold, the logon entries, and the service. Best-effort like
+; the rest: a step with nothing to remove is the normal case.
+;
+; What it cannot reach: the settings of other accounts on this machine. Their own copies
+; were removed when they signed in while machine-wide routing was armed (the machine's
+; settings replace them); one that was never signed in since keeps its `router install`
+; entries, and `belay router uninstall` cannot run any more. README, "Uninstalling".
+!macro NSIS_HOOK_PREUNINSTALL
+  ${If} $UpdateMode <> 1
+    nsExec::Exec '"$INSTDIR\belay-router.exe" router protect disable --purge'
+    Pop $0
+    nsExec::Exec '"$INSTDIR\belay-router.exe" router uninstall --agent claude-code'
+    Pop $0
+    nsExec::Exec '"$INSTDIR\belay-router.exe" router uninstall --agent claude-code --hooks'
+    Pop $0
+    nsExec::Exec '"$INSTDIR\belay-router.exe" router uninstall --agent codex'
+    Pop $0
+    nsExec::Exec '"$INSTDIR\belay-router.exe" router autostart disable'
+    Pop $0
+    nsExec::Exec '"$INSTDIR\belay.exe" install-service --uninstall'
+    Pop $0
+  ${EndIf}
+  nsExec::Exec 'taskkill /F /T /IM belay-router.exe'
+  Pop $0
+  nsExec::Exec 'taskkill /F /T /IM belay.exe'
+  Pop $0
+  Sleep 800
 !macroend

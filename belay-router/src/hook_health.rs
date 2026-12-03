@@ -42,6 +42,8 @@ pub enum Source {
     PolicyMachine,
     /// The managed settings file.
     ManagedFile,
+    /// Belay's own file in the managed settings folder (`router protect enable`).
+    ManagedDropIn,
 }
 
 impl Source {
@@ -51,6 +53,7 @@ impl Source {
             Source::PolicyUser => "policy_user",
             Source::PolicyMachine => "policy_machine",
             Source::ManagedFile => "managed_file",
+            Source::ManagedDropIn => "managed_drop_in",
         }
     }
 }
@@ -115,6 +118,8 @@ pub fn registrations(settings: &Path) -> (Vec<Registration>, Vec<String>) {
     }
     let managed = managed_settings_path();
     add(Source::ManagedFile, managed.display().to_string(), install::claude_code_hooks(&managed), false);
+    let drop_in = belay_router::machine::drop_in_path(&belay_router::machine::managed_dir());
+    add(Source::ManagedDropIn, drop_in.display().to_string(), install::claude_code_hooks(&drop_in), true);
     (found, errors)
 }
 
@@ -366,6 +371,10 @@ fn removal_hint(reg: &Registration) -> String {
         Source::PolicyUser => policy("HKCU", " (as administrator, if access is denied)"),
         Source::PolicyMachine => policy("HKLM", " as administrator"),
         Source::ManagedFile => format!("The copy in {} is managed settings: whoever manages this machine removes it.", reg.place),
+        Source::ManagedDropIn => format!(
+            "The copy in {} is machine-wide routing, set for every account: keep that one (`belay router start` removes this account's own copy on the same port).",
+            reg.place
+        ),
     }
 }
 
@@ -407,7 +416,9 @@ pub fn status_json(settings: &Result<Hooks, String>, regs: &[Registration], erro
                 reg.place
             ));
         }
-        if let (true, Some(port), Some(router)) = (reg.hooks.blocks(), port, &router) {
+        // The machine's own file is judged with machine-wide routing (`machine` in the status),
+        // which also knows how to get out of it; the advice below is for an account's own hooks.
+        if let (true, Some(port), Some(router), false) = (reg.hooks.blocks(), port, &router, reg.source == Source::ManagedDropIn) {
             if !router.survives() {
                 lockout_risk = true;
                 let first = router.end_it_first();

@@ -346,6 +346,7 @@ pub fn run() {
             // "Route Claude Code through Belay" switch (belay router install/uninstall).
             commands::get_router_setup,
             commands::set_router_setup,
+            commands::start_router,
             // In-app updater (check + signature-verified install).
             commands::check_update,
             commands::install_update,

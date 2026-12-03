@@ -132,8 +132,15 @@ fn service_main(_args: Vec<OsString>) {
     // daemon starts.
     redirect_std_to_log();
 
+    // Machine-wide routing (`belay router protect enable`, run by the installer) is armed by
+    // this service: see [`keep_routing_armed`].
+    let arming = keep_routing_armed(Arc::clone(&shutdown));
+
     // Blocks until the Stop handler sets `shutdown` and wakes the accept loop.
     belayd::app::run_daemon_with_shutdown(shutdown);
+    if let Some(arming) = arming {
+        let _ = arming.join();
+    }
 
     let stopped = ServiceStatus {
         current_state: ServiceState::Stopped,
@@ -141,6 +148,56 @@ fn service_main(_args: Vec<OsString>) {
         ..running
     };
     let _ = status_handle.set_service_status(stopped);
+}
+
+/// The router program installed next to the service's own, if it is there.
+fn router_program(service_exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let program = service_exe.parent()?.join("belay-router.exe");
+    program.is_file().then_some(program)
+}
+
+/// How long to wait before starting the arming process again after it exited.
+const ARMING_RESTART: Duration = Duration::from_secs(30);
+
+/// Keep `belay-router.exe router protect reconcile --watch` running while the service runs.
+///
+/// The installer turns machine-wide routing on while no router runs yet (the router runs as
+/// the signed-in account, the installer does not), so it writes Claude Code's managed
+/// settings in a form that cannot stop a prompt. Making them binding takes a write only an
+/// administrator or this service can do, and it must happen only once the router answers.
+/// That process looks every few seconds and arms then; it never disarms and it starts
+/// nothing. It is ended with the service, and started again if it exits.
+///
+/// `None` when no router program is installed next to this one.
+fn keep_routing_armed(shutdown: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let program = router_program(&std::env::current_exe().ok()?)?;
+    Some(std::thread::spawn(move || {
+        let mut child: Option<std::process::Child> = None;
+        let mut not_before = std::time::Instant::now();
+        while !shutdown.load(Ordering::SeqCst) {
+            let running = child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+            if !running && std::time::Instant::now() >= not_before {
+                child = Command::new(&program)
+                    .args(["router", "protect", "reconcile", "--watch"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .ok();
+                not_before = std::time::Instant::now() + ARMING_RESTART;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if let Some(mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }))
 }
 
 /// Point the process's STD_ERROR and STD_OUTPUT handles at
@@ -333,5 +390,18 @@ mod tests {
         // A winapi error keeps its code through to_io, which these checks rely on.
         let wrapped = to_io(windows_service::Error::Winapi(os(1073)));
         assert!(is_already_registered(&wrapped));
+    }
+
+    /// The arming process is the router program next to the service's own, and nothing is
+    /// started when that program is not installed.
+    #[test]
+    fn the_router_program_is_looked_for_next_to_the_service() {
+        let dir = std::env::temp_dir().join(format!("belay-service-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = dir.join("belay.exe");
+        assert_eq!(router_program(&service), None);
+        std::fs::write(dir.join("belay-router.exe"), b"").unwrap();
+        assert_eq!(router_program(&service), Some(dir.join("belay-router.exe")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
