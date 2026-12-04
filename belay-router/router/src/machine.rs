@@ -171,12 +171,17 @@ pub fn armed_document(port: u16) -> Value {
     })
 }
 
-/// Read the drop-in below `managed`. A file that cannot be read at all is `Err`; one that
-/// reads but is not what Belay writes is [`DropIn::Damaged`].
+/// Read the drop-in below `managed`. Only a file that is known not to be there is
+/// [`DropIn::Absent`]; one that cannot be looked at or read (another program holds it open),
+/// or that reads but is not what Belay writes, is [`DropIn::Damaged`]. The difference matters:
+/// [`apply`] writes the pending form where there is no file, and an account without rights
+/// can make a file unreadable but cannot remove it.
 pub fn read_drop_in(managed: &Path) -> Result<DropIn, String> {
     let path = drop_in_path(managed);
-    if !path.exists() {
-        return Ok(DropIn::Absent);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DropIn::Absent),
+        Err(e) => return Ok(DropIn::Damaged { why: format!("it cannot be looked at: {e}") }),
     }
     let damaged = |why: &str| Ok(DropIn::Damaged { why: why.to_string() });
     let (hooks, routing) = match (install::claude_code_hooks(&path), install::claude_code_routing(&path)) {
@@ -266,10 +271,13 @@ pub struct Outcome {
 }
 
 /// Bring the drop-in in line with the switch. With the switch on: write it armed when the
-/// router is sure to be there (`router.survives()`), keep it armed under [`Arming::Keep`],
-/// and otherwise write it pending. With the switch paused: pending. With it off or never set:
-/// nothing is written. `router.autostart` must say whether the start entry is in place; the
-/// start entry itself is the caller's to set ([`enable`]).
+/// router is sure to be there (`router.survives()`), and otherwise write it pending. Under
+/// [`Arming::Keep`] the pending form is written only where there is no file or a pending one:
+/// a file that is armed, or that cannot be read, is left as it is, because an account without
+/// rights can stop the router and can hold the file open, and neither may take routing back.
+/// With the switch paused: pending. With it off or never set: nothing is written.
+/// `router.autostart` must say whether the start entry is in place; the start entry itself is
+/// the caller's to set ([`enable`]).
 pub fn apply(machine: &dyn Machine, managed: &Path, router: &HookRouter, arming: Arming) -> Result<Outcome, String> {
     let desired = machine.desired()?;
     let current = read_drop_in(managed)?;
@@ -281,7 +289,12 @@ pub fn apply(machine: &dyn Machine, managed: &Path, router: &HookRouter, arming:
         Switch::Off => return Ok(out),
         Switch::Paused => DropIn::Pending { port },
         Switch::On if router.survives() => DropIn::Armed { port },
-        Switch::On if arming == Arming::Keep && current == (DropIn::Armed { port }) => DropIn::Armed { port },
+        Switch::On if arming == Arming::Keep && !matches!(current, DropIn::Absent | DropIn::Pending { .. }) => {
+            if let DropIn::Damaged { why } = &current {
+                out.notes.push(format!("left as it is ({why}): `belay router protect enable`, run as administrator, writes it again"));
+            }
+            return Ok(out);
+        }
         Switch::On => DropIn::Pending { port },
     };
     if want != current {
@@ -333,8 +346,6 @@ pub fn enable(machine: &mut dyn Machine, managed: &Path, exe: &Path, port: u16, 
         (Enable::Default, Some(d)) => d.port,
         _ => port,
     };
-    // Read the drop-in before anything is written: a file Belay cannot read stops here.
-    read_drop_in(managed)?;
     let command = start_command(exe, port);
     let mut changed = false;
     if machine.start_entry()?.as_deref() != Some(command.as_str()) {
@@ -358,52 +369,70 @@ pub fn enable(machine: &mut dyn Machine, managed: &Path, exe: &Path, port: u16, 
 /// `router recover`: Claude Code cannot connect and the router cannot be brought back. Puts
 /// the drop-in in its pending form (no API address, hooks fail open) and pauses the switch,
 /// so nothing arms it again until an administrator runs `protect enable`.
+///
+/// This is the way out, so it does not depend on the switch being readable: a switch that
+/// holds something else (set by hand), or no switch next to a file that is there, is treated
+/// as "on" and written again as paused.
 pub fn recover(machine: &mut dyn Machine, managed: &Path) -> Result<Outcome, String> {
-    let Some(before) = machine.desired()? else {
-        let drop_in = read_drop_in(managed)?;
-        return Ok(Outcome { switch: None, drop_in, changed: false, notes: vec!["machine-wide routing was never turned on here: nothing to recover".into()] });
+    let read = machine.desired();
+    let current = read_drop_in(managed)?;
+    let mut notes = Vec::new();
+    let before = match &read {
+        Ok(Some(d)) => Some(*d),
+        Ok(None) if current == DropIn::Absent => {
+            return Ok(Outcome { switch: None, drop_in: current, changed: false, notes: vec!["machine-wide routing was never turned on here: nothing to recover".into()] });
+        }
+        Ok(None) => None,
+        Err(e) => {
+            notes.push(format!("the switch could not be read ({e}); it is set again"));
+            None
+        }
     };
-    if before.switch == Switch::Off {
+    if before.map(|d| d.switch) == Some(Switch::Off) {
         // Off already means no drop-in; make sure of it, since this command is the way out.
         let removed = remove_drop_in(managed)?;
         return Ok(Outcome { switch: Some(Switch::Off), drop_in: DropIn::Absent, changed: removed, notes: vec!["machine-wide routing is off".into()] });
     }
-    let desired = Desired { switch: Switch::Paused, port: before.port };
+    let port = before.map(|d| d.port).or(current.port()).unwrap_or(crate::DEFAULT_PORT);
+    let desired = Desired { switch: Switch::Paused, port };
     let mut changed = false;
     // The drop-in first: if the switch cannot be written, Claude Code is still let through.
-    if read_drop_in(managed)? != (DropIn::Pending { port: before.port }) {
-        write_drop_in(managed, &pending_document(before.port))?;
+    if current != (DropIn::Pending { port }) {
+        write_drop_in(managed, &pending_document(port))?;
         changed = true;
     }
-    if before != desired {
+    if before != Some(desired) {
         machine.set_desired(desired)?;
         changed = true;
     }
-    Ok(Outcome { switch: Some(Switch::Paused), drop_in: DropIn::Pending { port: before.port }, changed, notes: Vec::new() })
+    Ok(Outcome { switch: Some(Switch::Paused), drop_in: DropIn::Pending { port }, changed, notes })
 }
 
 /// Turn machine-wide routing off: remove the drop-in and the start entry, and set the switch
 /// off so an upgrade leaves it off. With `purge` (uninstall) the switch is forgotten instead.
 /// The drop-in goes first: whatever fails after that, Claude Code is no longer pointed at a
-/// router.
+/// router. Then the switch, so that nothing writes the drop-in again if the start entry cannot
+/// be removed. A switch that cannot be read (set by hand to something else) does not stop any
+/// of it: it is written, or forgotten, like any other.
 pub fn disable(machine: &mut dyn Machine, managed: &Path, purge: bool) -> Result<Outcome, String> {
-    let before = machine.desired()?;
+    let before = machine.desired();
     let mut changed = remove_drop_in(managed)?;
-    changed |= machine.remove_start_entry()?;
     let switch = if purge {
-        if before.is_some() {
+        if before != Ok(None) {
             machine.clear_desired()?;
             changed = true;
         }
         None
     } else {
-        let desired = Desired { switch: Switch::Off, port: before.map_or(crate::DEFAULT_PORT, |d| d.port) };
-        if before != Some(desired) {
+        let port = before.as_ref().ok().copied().flatten().map_or(crate::DEFAULT_PORT, |d| d.port);
+        let desired = Desired { switch: Switch::Off, port };
+        if before != Ok(Some(desired)) {
             machine.set_desired(desired)?;
             changed = true;
         }
         Some(Switch::Off)
     };
+    changed |= machine.remove_start_entry()?;
     Ok(Outcome { switch, drop_in: DropIn::Absent, changed, notes: Vec::new() })
 }
 
@@ -570,6 +599,10 @@ pub(crate) mod tests {
         pub start: Option<String>,
         pub policy: Option<String>,
         pub deny: bool,
+        /// The switch holds something that is not a switch: reading it fails.
+        pub unreadable: bool,
+        /// The start entry cannot be removed.
+        pub keep_start: bool,
         pub writes: usize,
     }
 
@@ -585,16 +618,21 @@ pub(crate) mod tests {
 
     impl Machine for FakeMachine {
         fn desired(&self) -> Result<Option<Desired>, String> {
+            if self.unreadable {
+                return Err("the switch holds \"On\", which is not on, paused or off".into());
+            }
             Ok(self.desired)
         }
         fn set_desired(&mut self, desired: Desired) -> Result<(), String> {
             self.write()?;
             self.desired = Some(desired);
+            self.unreadable = false;
             Ok(())
         }
         fn clear_desired(&mut self) -> Result<(), String> {
             self.write()?;
             self.desired = None;
+            self.unreadable = false;
             Ok(())
         }
         fn start_entry(&self) -> Result<Option<String>, String> {
@@ -608,6 +646,9 @@ pub(crate) mod tests {
         fn remove_start_entry(&mut self) -> Result<bool, String> {
             if self.start.is_none() {
                 return Ok(false);
+            }
+            if self.keep_start {
+                return Err("the start entry could not be removed".into());
             }
             self.write()?;
             self.start = None;
@@ -658,7 +699,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_drop_in_that_is_not_what_belay_writes_is_damaged_and_rewritten() {
+    fn a_drop_in_that_is_not_what_belay_writes_is_damaged_and_an_administrator_rewrites_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = drop_in_path(dir.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -683,11 +724,44 @@ pub(crate) mod tests {
         ] {
             fs::write(&path, &text).unwrap();
             assert!(matches!(read_drop_in(dir.path()).unwrap(), DropIn::Damaged { .. }), "{text}");
-            let m = FakeMachine { desired: on(PORT), ..FakeMachine::default() };
+            let mut m = FakeMachine { desired: on(PORT), ..FakeMachine::default() };
+            // The service's run with no router: it cannot tell a file that was armed from one
+            // that never was, so it writes nothing and says why.
             let out = apply(&m, dir.path(), &GONE, Arming::Keep).unwrap();
-            assert_eq!(out.drop_in, DropIn::Pending { port: PORT }, "a damaged file never stays, and never arms by itself: {text}");
+            assert!(!out.changed && out.notes[0].contains("left as it is"), "{text}: {:?}", out.notes);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            // An administrator's `protect enable`, or an install: written again, pending first.
+            let out = enable(&mut m, dir.path(), &exe(), PORT, &GONE, Enable::Explicit).unwrap();
+            assert_eq!(out.drop_in, DropIn::Pending { port: PORT }, "{text}");
             assert_eq!(read_drop_in(dir.path()).unwrap(), DropIn::Pending { port: PORT });
+            // With the router there the service's run does write it: armed.
+            fs::write(&path, &text).unwrap();
+            assert_eq!(apply(&m, dir.path(), &THERE, Arming::Keep).unwrap().drop_in, DropIn::Armed { port: PORT }, "{text}");
         }
+    }
+
+    /// An account without rights cannot write the file, but it can hold it open so that it
+    /// cannot be read, and it can stop the router. Together those must not get the service to
+    /// write the pending form over an armed file.
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_taken_for_one_that_is_not_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = drop_in_path(dir.path());
+        // A folder where the file belongs: it is there, and reading it fails.
+        fs::create_dir_all(&path).unwrap();
+        let DropIn::Damaged { why } = read_drop_in(dir.path()).unwrap() else { panic!("unreadable is not absent") };
+        assert!(!why.is_empty());
+        let m = FakeMachine { desired: on(PORT), ..FakeMachine::default() };
+        for router in [GONE, HookRouter { inside_claude: Some(true), ..THERE }] {
+            let out = apply(&m, dir.path(), &router, Arming::Keep).unwrap();
+            assert!(!out.changed, "{:?}", out.notes);
+            assert!(path.is_dir(), "nothing was written over it");
+        }
+        // Armed for another port (an administrator moved the switch by hand): kept as well.
+        fs::remove_dir(&path).unwrap();
+        write_drop_in(dir.path(), &armed_document(9001)).unwrap();
+        assert!(!apply(&m, dir.path(), &GONE, Arming::Keep).unwrap().changed);
+        assert_eq!(read_drop_in(dir.path()).unwrap(), DropIn::Armed { port: 9001 });
     }
 
     /// A fresh install: the installer runs elevated before any router runs. Nothing that can
@@ -826,6 +900,67 @@ pub(crate) mod tests {
         let err = recover(&mut m, dir.path()).unwrap_err();
         assert!(err.starts_with(NEEDS_ADMIN), "{err}");
         assert_eq!(read_drop_in(dir.path()).unwrap(), DropIn::Pending { port: PORT });
+    }
+
+    /// The ways out do not depend on the switch: one that holds something else (set by hand),
+    /// or that is missing next to an armed file, stops neither `recover` nor `disable`.
+    #[test]
+    fn recover_and_disable_work_when_the_switch_cannot_be_read_or_is_missing() {
+        // Unreadable switch, armed file on a port that is not the default.
+        let armed = |m: &mut FakeMachine, dir: &Path| {
+            enable(m, dir, &exe(), 9001, &THERE, Enable::Explicit).unwrap();
+            assert_eq!(read_drop_in(dir).unwrap(), DropIn::Armed { port: 9001 });
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = FakeMachine::default();
+        armed(&mut m, dir.path());
+        m.unreadable = true;
+        let out = recover(&mut m, dir.path()).unwrap();
+        assert_eq!((out.switch, &out.drop_in), (Some(Switch::Paused), &DropIn::Pending { port: 9001 }), "the port comes from the file");
+        assert!(out.notes[0].contains("could not be read"), "{:?}", out.notes);
+        assert_eq!(m.desired().unwrap(), Some(Desired { switch: Switch::Paused, port: 9001 }));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = FakeMachine::default();
+        armed(&mut m, dir.path());
+        m.unreadable = true;
+        let out = disable(&mut m, dir.path(), false).unwrap();
+        assert!(out.changed && !drop_in_path(dir.path()).exists());
+        assert_eq!((m.desired().unwrap().map(|d| d.switch), m.start.clone()), (Some(Switch::Off), None));
+
+        // The uninstaller.
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = FakeMachine::default();
+        armed(&mut m, dir.path());
+        m.unreadable = true;
+        disable(&mut m, dir.path(), true).unwrap();
+        assert!(!drop_in_path(dir.path()).exists());
+        assert_eq!((m.desired().unwrap(), m.start.clone()), (None, None));
+
+        // No switch at all (a registry put back from before) and an armed file.
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = FakeMachine::default();
+        armed(&mut m, dir.path());
+        m.desired = None;
+        let out = recover(&mut m, dir.path()).unwrap();
+        assert!(out.changed);
+        assert_eq!(read_drop_in(dir.path()).unwrap(), DropIn::Pending { port: 9001 });
+        assert_eq!(m.desired, Some(Desired { switch: Switch::Paused, port: 9001 }));
+    }
+
+    /// The switch is set off before the start entry is removed: if that removal fails, the
+    /// service finds the switch off and does not write the file again.
+    #[test]
+    fn a_disable_that_fails_half_way_is_not_undone_by_the_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = FakeMachine::default();
+        enable(&mut m, dir.path(), &exe(), PORT, &THERE, Enable::Explicit).unwrap();
+        m.keep_start = true;
+        disable(&mut m, dir.path(), false).unwrap_err();
+        assert_eq!(m.desired, Some(Desired { switch: Switch::Off, port: PORT }));
+        assert!(m.start.is_some());
+        assert!(!apply(&m, dir.path(), &THERE, Arming::Keep).unwrap().changed);
+        assert_eq!(read_drop_in(dir.path()).unwrap(), DropIn::Absent);
     }
 
     #[test]

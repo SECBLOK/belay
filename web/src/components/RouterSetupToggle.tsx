@@ -139,8 +139,10 @@ export default function RouterSetupToggle({ className = "" }: { className?: stri
         <div data-testid="router-not-running" className="mt-2 text-xs" style={{ color: "var(--deny, #C62828)" }}>
           {machine ? (
             <>
-              The router isn't running, so Claude Code can't reach its model. It is started again
-              by itself within a minute.{" "}
+              {state.state === "armed"
+                ? "The router isn't running, so Claude Code can't reach its model."
+                : "The router isn't running, so Claude Code is not routed and nothing is inspected."}{" "}
+              It is started again by itself within a minute.{" "}
               <button
                 data-testid="router-start"
                 onClick={() => void run("start", startRouter)}

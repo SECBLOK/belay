@@ -718,19 +718,8 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
             let port = port.or_else(crate::protect::machine_port).unwrap_or(belay_router::DEFAULT_PORT);
             let dir = user_belay_dir();
             if background {
-                // Sign-in: this account's own copy of what the machine sets goes first.
-                log_tidy(&dir, crate::protect::tidy_this_account(port));
                 return crate::supervise::run_in_background(port, false, &dir);
             }
-            // After a fresh install the Belay service arms routing a little after the router
-            // answers, which is after the tidy at sign-in ran: look again once it has.
-            let later = dir.clone();
-            std::thread::spawn(move || {
-                for wait in [60, 240] {
-                    std::thread::sleep(std::time::Duration::from_secs(wait));
-                    log_tidy(&later, crate::protect::tidy_this_account(port));
-                }
-            });
             crate::supervise::run(port, &dir)
         }
         RouterCmd::Status { json } => {
@@ -925,19 +914,6 @@ pub(crate) fn status_json(
         "port": port,
         "running": running,
     })
-}
-
-/// Write what a tidy-up removed to the router's log (nothing is on screen at sign-in).
-fn log_tidy(user_belay_dir: &std::path::Path, lines: Vec<String>) {
-    use std::io::Write;
-    if lines.is_empty() {
-        return;
-    }
-    if let Ok(mut f) = crate::router_autostart::open_log(&crate::router_autostart::log_path(user_belay_dir)) {
-        for line in &lines {
-            let _ = writeln!(f, "belay router: {line}");
-        }
-    }
 }
 
 /// Add machine-wide routing to `router status --json`: the `machine` object, and what it

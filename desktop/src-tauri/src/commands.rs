@@ -1173,7 +1173,16 @@ async fn run_belay_elevated(args: &[&str]) -> Result<(), String> {
     let what = args.join(" ");
     #[cfg(windows)]
     {
-        let bin = belay_bin().to_string_lossy().to_string();
+        // Only the program installed next to this app runs behind the prompt. `$BELAY_BIN`
+        // and `PATH` are the account's to set, and must not choose what an administrator
+        // approves.
+        let bin = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(belay_bin_name())))
+            .filter(|bin| bin.is_file())
+            .ok_or_else(|| format!("`belay {what}` needs administrator rights, and the belay program was not found next to this app"))?
+            .to_string_lossy()
+            .to_string();
         let status = hidden_command("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &elevated_script(&bin, args)])
             .stdin(std::process::Stdio::null())

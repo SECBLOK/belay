@@ -120,6 +120,18 @@ it("machine-wide: a stopped router can be started without administrator rights",
   await waitFor(() => expect(screen.queryByTestId("router-not-running")).toBeNull());
 });
 
+it("machine-wide: a stopped router locks Claude Code out only once routing is armed", async () => {
+  getRouterSetup.mockResolvedValue({ ...M_ON, state: "armed", running: false });
+  const armed = render(<RouterSetupToggle />);
+  expect((await screen.findByTestId("router-not-running")).textContent).toMatch(/can't reach its model/);
+  armed.unmount();
+  getRouterSetup.mockResolvedValue({ ...M_ON, routed: false, routed_by: null, state: "pending", running: false });
+  render(<RouterSetupToggle />);
+  const note = await screen.findByTestId("router-not-running");
+  expect(note.textContent).toMatch(/not routed and nothing is inspected/);
+  expect(note.textContent).not.toMatch(/can't reach/);
+});
+
 it("machine-wide: paused by an administrator is shown as off with the reason", async () => {
   getRouterSetup.mockResolvedValue({ ...M_OFF, switch: "paused", state: "pending" });
   render(<RouterSetupToggle />);

@@ -92,7 +92,11 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let tmp = path.with_extension("belay-tmp");
     fs::write(&tmp, bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("replacing {}: {e}", path.display()))
+    fs::rename(&tmp, path).map_err(|e| {
+        // Not left behind: it would keep a folder that is otherwise empty from being removed.
+        let _ = fs::remove_file(&tmp);
+        format!("replacing {}: {e}", path.display())
+    })
 }
 
 /// Copy `path` to `<path>.belay-router-backup` once (first install only).

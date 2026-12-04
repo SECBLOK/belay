@@ -139,10 +139,18 @@ impl Host for Process {
     }
 }
 
-/// Hold the supervisor's lock for this account and port. `None`: another supervisor has it.
-/// Windows only (the file is opened without sharing); elsewhere there is no start entry that
-/// could start a second one.
-fn lock(user_belay_dir: &Path, port: u16) -> Option<std::fs::File> {
+/// Why the supervisor's lock was not taken.
+#[derive(Debug)]
+enum NoLock {
+    /// Another supervisor for this account and port holds it.
+    Held,
+    /// The lock file could not be opened for another reason (the folder cannot be written).
+    Failed(String),
+}
+
+/// Hold the supervisor's lock for this account and port. Windows only (the file is opened
+/// without sharing); elsewhere there is no start entry that could start a second one.
+fn lock(user_belay_dir: &Path, port: u16) -> Result<std::fs::File, NoLock> {
     let _ = std::fs::create_dir_all(user_belay_dir);
     let path = user_belay_dir.join(format!("router-supervisor-{port}.lock"));
     let mut open = std::fs::OpenOptions::new();
@@ -152,14 +160,22 @@ fn lock(user_belay_dir: &Path, port: u16) -> Option<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         open.share_mode(0);
     }
-    open.open(path).ok()
+    // 32: ERROR_SHARING_VIOLATION, the file is open in another process.
+    open.open(&path).map_err(|e| if cfg!(windows) && e.raw_os_error() == Some(32) { NoLock::Held } else { NoLock::Failed(format!("cannot open {}: {e}", path.display())) })
 }
 
 /// `router supervise --port <port>`: run the loop in this process until it is ended.
 pub fn run(port: u16, user_belay_dir: &Path) -> ExitCode {
-    let Some(_lock) = lock(user_belay_dir, port) else {
-        println!("belay router: a supervisor for port {port} is already running for this account");
-        return ExitCode::SUCCESS;
+    let _lock = match lock(user_belay_dir, port) {
+        Ok(file) => file,
+        Err(NoLock::Held) => {
+            println!("belay router: a supervisor for port {port} is already running for this account");
+            return ExitCode::SUCCESS;
+        }
+        Err(NoLock::Failed(e)) => {
+            eprintln!("belay router: the supervisor was not started: {e}");
+            return ExitCode::FAILURE;
+        }
     };
     let mut host = Process { port, log: crate::router_autostart::log_path(user_belay_dir) };
     host.log(&format!("keeping a router running on 127.0.0.1:{port}"));
@@ -247,12 +263,21 @@ mod tests {
     fn only_one_supervisor_per_account_and_port() {
         let dir = tempfile::tempdir().unwrap();
         let first = lock(dir.path(), 8788);
-        assert!(first.is_some());
+        assert!(first.is_ok());
         if cfg!(windows) {
-            assert!(lock(dir.path(), 8788).is_none(), "the second finds the lock held");
+            assert!(matches!(lock(dir.path(), 8788), Err(NoLock::Held)), "the second finds the lock held");
         }
-        assert!(lock(dir.path(), 9001).is_some(), "another port is another supervisor");
+        assert!(lock(dir.path(), 9001).is_ok(), "another port is another supervisor");
         drop(first);
-        assert!(lock(dir.path(), 8788).is_some());
+        assert!(lock(dir.path(), 8788).is_ok());
+    }
+
+    /// A lock file that cannot be opened is an error, not "already running".
+    #[test]
+    fn a_lock_that_cannot_be_opened_is_not_taken_for_a_running_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        // A folder where the lock file belongs.
+        std::fs::create_dir_all(dir.path().join("router-supervisor-8788.lock")).unwrap();
+        assert!(matches!(lock(dir.path(), 8788), Err(NoLock::Failed(e)) if e.contains("router-supervisor-8788.lock")));
     }
 }

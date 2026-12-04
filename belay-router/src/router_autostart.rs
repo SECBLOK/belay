@@ -56,7 +56,7 @@ pub fn command_port(cmd: &str) -> Option<u16> {
 }
 
 /// Whether a logon command starts a router on `port` with a program that is still there.
-fn command_serves(cmd: &str, port: u16) -> bool {
+pub(crate) fn command_serves(cmd: &str, port: u16) -> bool {
     command_port(cmd) == Some(port) && split_command(cmd).is_some_and(|(exe, _)| exe.is_file())
 }
 
@@ -271,18 +271,6 @@ pub fn machine_start_entry() -> Result<Option<String>, String> {
 /// is still there.
 pub fn machine_serves(port: u16) -> bool {
     machine_start_entry().ok().flatten().is_some_and(|cmd| command_serves(&cmd, port))
-}
-
-/// Remove this account's own logon entries that start a router on `port` (the machine's start
-/// entry does that now). Entries for another port stay. Returns what was removed.
-pub fn remove_user_entries_for(port: u16) -> Vec<&'static str> {
-    let entries = [RUN_VALUE, RUN_VALUE_HOOKS].map(|name| (name, value_at(RUN_KEY, name).ok().flatten()));
-    entries_for(port, &entries).into_iter().filter(|name| remove_at(RUN_KEY, name).unwrap_or(false)).collect()
-}
-
-/// Which of an account's logon entries (name, command) start a router on `port`.
-fn entries_for(port: u16, entries: &[(&'static str, Option<String>)]) -> Vec<&'static str> {
-    entries.iter().filter(|(_, cmd)| cmd.as_deref().and_then(command_port) == Some(port)).map(|(name, _)| *name).collect()
 }
 
 /// Make sure a router starts at logon on the port Claude Code's hooks post to. The main entry
@@ -615,20 +603,6 @@ mod tests {
         assert!(disable_at(&key).unwrap());
         assert!(!serves_at(&key, 8788) && !serves_at(&key, 8790));
         reg::delete_key(&key);
-    }
-
-    /// Once the machine starts the router for every account, an account's own entries for
-    /// the same port are not needed; one for another port is someone's own set-up and stays,
-    /// and so does an entry that starts something else.
-    #[test]
-    fn an_accounts_own_entries_for_the_machines_port_are_picked_and_others_stay() {
-        let exe = Path::new(r"C:\x\belay-router.exe");
-        let entries = [(RUN_VALUE, Some(logon_command(exe, 8788))), (RUN_VALUE_HOOKS, Some(logon_command(exe, 9001)))];
-        assert_eq!(entries_for(8788, &entries), vec![RUN_VALUE]);
-        assert_eq!(entries_for(9001, &entries), vec![RUN_VALUE_HOOKS]);
-        assert!(entries_for(8790, &entries).is_empty());
-        let other = [(RUN_VALUE, Some(r#""C:\x\other.exe" --port 8788"#.to_string())), (RUN_VALUE_HOOKS, None)];
-        assert!(entries_for(8788, &other).is_empty());
     }
 
     #[test]

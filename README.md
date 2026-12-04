@@ -379,9 +379,10 @@ settings file has two forms:
   the start entry is in place.
 
 The Belay service looks every 15 seconds and arms the file once the router
-answers. It never takes an armed file back: if stopping the router disarmed
-routing, stopping the router would be the way to turn routing off without the
-rights to. So while routing is armed and the router is down, Claude Code cannot
+answers. It never takes an armed file back, and it never writes over a file it
+cannot read: if stopping the router, or holding the file open, disarmed
+routing, that would be the way to turn routing off without the rights to. So
+while routing is armed and the router is down, Claude Code cannot
 connect, in a terminal and in the Code tab, until the router is back. Three
 things keep that short:
 
@@ -391,7 +392,14 @@ things keep that short:
 - `belay router recover`, **run as administrator**, is the way out when the
   router itself is broken: it puts the file back in its pending form, so Claude
   Code connects directly and nothing is inspected, and it stays that way until
-  an administrator runs `belay router protect enable` again.
+  an administrator runs `belay router protect enable` again. It works when the
+  switch in the registry is missing or holds something else.
+- If Belay's programs themselves are gone or broken, an administrator can
+  delete the file by hand; it is the only file Belay owns in that folder:
+
+  ```powershell
+  Remove-Item "$env:ProgramFiles\ClaudeCode\managed-settings.d\50-belay-router.json"
+  ```
 
 `belay router status` works without Claude running and says which of these
 states the machine is in, what is wrong, and which command fixes it.
@@ -419,6 +427,11 @@ themselves; the app's switch shows the Windows prompt.
   (Claude Code then cannot connect; it is not let through), and a program of
   theirs that takes the router's port before the router does would receive
   what Claude Code sends. Belay does not defend against either here.
+- The start entry runs the router program from the folder Belay is installed
+  in. Installed outside `Program Files`, in a folder an account without rights
+  can write, that account could replace the program the others run at
+  sign-in. `belay router protect enable` warns when the program is outside
+  `Program Files`. On a shared computer, install to the default folder.
 - One router serves the port for the whole computer. With two accounts signed
   in at the same time, the second account's Claude Code goes through the
   router the first account started, which runs as the first account.
@@ -441,14 +454,20 @@ An install that predates this (0.3.x and earlier) has no
 switch stored, so **the first upgrade turns routing on**, whatever the app's
 switch showed before. After that an upgrade keeps what an administrator set:
 `off` stays off, `paused` stays paused, the port stays. During an upgrade the
-installer stops the router and writes the pending form, so for up to a minute
-Claude Code is first unable to connect and then not inspected, until the new
-router answers.
+installer stops the router, removes the managed settings file, and writes it
+again in its pending form once the new files are in place. A Claude Code
+session that is open during the upgrade may be unable to connect until the new
+router answers. A session started during the upgrade connects directly and is
+not inspected, until routing is armed again within a minute of the new router
+answering. An upgrade that is cancelled or fails half way leaves the file
+removed, not armed.
 
-Once routing is armed, an account's own copy of the same settings (from
-`belay router install`, on the same port) is removed at its next sign-in or
-`belay router start`, with its own logon entries for that port. The removals
-are listed in `~/.belay/router.log`. A copy for another port is left alone.
+An account's own routing (from `belay router install`) is not touched by any
+of this. On the same port it does no harm to routing, but Belay's hooks are
+then registered twice for that account and every prompt and tool result is
+inspected twice; `belay router status` says so and names the commands that
+remove the account's own copy (`belay router uninstall --agent claude-code`,
+and the same with `--hooks`).
 
 #### macOS and Linux
 
@@ -464,10 +483,10 @@ The Windows uninstaller removes the managed settings file first, then the
 start entry and the switch, the uninstalling account's own router settings and
 logon entries, and the Belay service. Claude Code then connects directly. It
 cannot reach other accounts' own settings: one that ran `belay router install`
-itself and never signed in while routing was armed keeps
-`ANTHROPIC_BASE_URL` (and the hooks) in its `~/.claude/settings.json`, and
-Claude Code on that account cannot connect until those entries are deleted by
-hand. To remove everything by hand instead, as administrator:
+itself keeps `ANTHROPIC_BASE_URL` (and the hooks) in its
+`~/.claude/settings.json`, and Claude Code on that account cannot connect
+until `belay router uninstall --agent claude-code` is run on that account
+before the uninstall, or those entries are deleted by hand after it. To remove everything by hand instead, as administrator:
 
 ```powershell
 belay router protect disable --purge

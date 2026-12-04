@@ -1,7 +1,7 @@
 //! `belay router protect …`, `router recover` and `router start`: machine-wide routing from
 //! the command line. The rules are in `belay_router::machine`; this module is the machine
-//! they run against (Windows: three places under `HKEY_LOCAL_MACHINE`), the commands, and
-//! the tidy-up of an account's own copy of what the machine now sets.
+//! they run against (Windows: three places under `HKEY_LOCAL_MACHINE`) and the commands.
+//! An account's own settings (`router install`) are never touched from here.
 //!
 //! The commands that change the machine need administrator rights and never ask for them:
 //! run without, they change nothing and say which command to run in an elevated terminal. The
@@ -177,6 +177,31 @@ pub fn other_gateway(settings: Option<&Path>, exported: Option<String>, port: u1
     in_settings.or(exported)
 }
 
+/// The folders programs are installed to, which only an administrator can write.
+fn program_folders() -> Vec<std::path::PathBuf> {
+    ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(std::path::PathBuf::from).collect()
+}
+
+/// The start entry runs `exe` for every account at sign-in. From a folder an account without
+/// rights can write (a build folder, a download), that account could replace the program the
+/// others then run: say so. `None` when `exe` is below one of `folders`.
+pub fn start_entry_warning(exe: &Path, folders: &[std::path::PathBuf]) -> Option<String> {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
+    let exe_text = lower(exe);
+    let inside = folders.iter().any(|f| {
+        let folder = lower(f);
+        let folder = folder.trim_end_matches('\\');
+        !folder.is_empty() && exe_text.strip_prefix(folder).is_some_and(|rest| rest.starts_with('\\'))
+    });
+    (!inside).then(|| {
+        format!(
+            "the start entry runs {} for every account at sign-in, and that is outside Program Files. \
+             Make sure only administrators can write that file and its folder, or install Belay and run this from the installed program.",
+            exe.display()
+        )
+    })
+}
+
 fn this_accounts_other_gateway(port: u16) -> Option<String> {
     let settings = install::claude_settings_path().ok();
     other_gateway(settings.as_deref(), std::env::var("ANTHROPIC_BASE_URL").ok(), port)
@@ -259,6 +284,9 @@ pub fn run(action: ProtectAction) -> ExitCode {
                 }
                 println!("WARNING: Claude Code on this account sends its requests to {other}. Machine-wide routing replaces that address for every account.");
             }
+            if let Some(warning) = start_entry_warning(&exe, &program_folders()) {
+                println!("WARNING: {warning}");
+            }
             let how = if default { Enable::Default } else { Enable::Explicit };
             // What the call arms for is the port it ends up with: an earlier port wins under --default.
             let probe = if default { earlier.unwrap_or(port) } else { port };
@@ -316,7 +344,7 @@ pub fn run(action: ProtectAction) -> ExitCode {
 }
 
 /// One run of `protect reconcile`: arm when the switch is on, the drop-in is not armed for its
-/// port, and the router is there. Asks about the router only then, so a machine at rest is
+/// port, and the router is there. It never takes an armed file back ([`Arming::Keep`]). Asks about the router only then, so a machine at rest is
 /// read from the registry and one file and nothing is connected to. Returns a line when
 /// something was written.
 pub fn reconcile(m: &dyn Machine, managed: &Path, router_of: &dyn Fn(u16) -> HookRouter) -> Result<Option<String>, String> {
@@ -326,7 +354,9 @@ pub fn reconcile(m: &dyn Machine, managed: &Path, router_of: &dyn Fn(u16) -> Hoo
     if machine::read_drop_in(managed)? == (DropIn::Armed { port }) {
         return Ok(None);
     }
-    let start_entry = m.start_entry()?.is_some_and(|cmd| crate::router_autostart::command_port(&cmd) == Some(port));
+    // The start entry must be for this port and name a program that is still there: one
+    // left behind by a removed install starts nothing at the next sign-in.
+    let start_entry = m.start_entry()?.is_some_and(|cmd| crate::router_autostart::command_serves(&cmd, port));
     let router = HookRouter { autostart: start_entry, ..router_of(port) };
     let out = machine::apply(m, managed, &router, Arming::Keep)?;
     Ok(out.changed.then(|| format!("machine-wide routing: {} ({})", out.drop_in.as_str(), machine::drop_in_path(managed).display())))
@@ -373,75 +403,13 @@ pub fn recover() -> ExitCode {
 /// `router start`: start the supervised router for this account now. No rights needed.
 pub fn start(port: Option<u16>, user_belay_dir: &Path) -> ExitCode {
     let port = port.or_else(machine_port).unwrap_or(belay_router::DEFAULT_PORT);
-    let code = if crate::router_autostart::listening(port) {
+    if crate::router_autostart::listening(port) {
         println!("belay router: already running on 127.0.0.1:{port}");
         // Make sure something brings it back when it dies; a second supervisor exits at once.
         crate::supervise::run_in_background(port, false, user_belay_dir)
     } else {
         crate::supervise::run_in_background(port, true, user_belay_dir)
-    };
-    for line in tidy_this_account(port) {
-        println!("  {line}");
     }
-    code
-}
-
-/// What an account's own files hold that the machine now sets, for [`tidy_account`].
-pub struct Account<'a> {
-    /// The account's `~/.claude/settings.json`.
-    pub settings: &'a Path,
-    /// Remove the account's own logon entries for a port; returns their names.
-    pub remove_logon_entries: &'a dyn Fn(u16) -> Vec<&'static str>,
-}
-
-/// Remove an account's own copy of what the machine sets, once the machine's is armed: the
-/// API address and the hooks `router install` wrote into the account's settings for the same
-/// port, and its own logon entries for that port. Left in place they do no harm to routing,
-/// but every prompt is then inspected once per copy of the hooks, and they outlive an
-/// uninstall run from another account. Nothing is touched while the machine's settings are
-/// not armed (they would be the only routing left), when a policy outranks them (Claude Code
-/// then ignores the machine's hooks), or for another port. Returns a line per removal.
-pub fn tidy_account(m: &dyn Machine, managed: &Path, account: &Account) -> Vec<String> {
-    let Ok(DropIn::Armed { port }) = machine::read_drop_in(managed) else {
-        return Vec::new();
-    };
-    if !matches!(m.desired(), Ok(Some(Desired { switch: Switch::On, .. }))) || !matches!(m.outranking_policy(), Ok(None)) {
-        return Vec::new();
-    }
-    let mut lines = Vec::new();
-    let settings = account.settings;
-    let same_address = install::claude_code_routing(settings).is_ok_and(|r| r.routed && r.base_url.as_deref() == Some(install::anthropic_base_url(port).as_str()));
-    if same_address {
-        match install::uninstall_claude_code(settings) {
-            Ok(r) if r.changed => lines.push(format!("{}: this account's own API address for Belay is removed (the machine sets it now)", settings.display())),
-            Ok(_) => {}
-            Err(e) => lines.push(format!("{}: left as it is ({e})", settings.display())),
-        }
-    }
-    let same_hooks = install::claude_code_hooks(settings).is_ok_and(|h| h.url.is_some() && !h.split && h.port() == Some(port));
-    if same_hooks {
-        match install::uninstall_claude_code_hooks(settings) {
-            Ok(r) if r.changed => lines.push(format!("{}: this account's own copy of Belay's hooks is removed (the machine sets them now)", settings.display())),
-            Ok(_) => {}
-            Err(e) => lines.push(format!("{}: left as it is ({e})", settings.display())),
-        }
-    }
-    for name in (account.remove_logon_entries)(port) {
-        lines.push(format!("this account's own logon entry {name} is removed (the machine's start entry starts the router now)"));
-    }
-    lines
-}
-
-/// [`tidy_account`] for the account this program runs as.
-pub fn tidy_this_account(port: u16) -> Vec<String> {
-    let (Some(m), Ok(settings)) = (this_machine(), install::claude_settings_path()) else {
-        return Vec::new();
-    };
-    let managed = machine::managed_dir();
-    if machine::read_drop_in(&managed).ok().and_then(|d| d.port()) != Some(port) {
-        return Vec::new();
-    }
-    tidy_account(m.as_ref(), &managed, &Account { settings: &settings, remove_logon_entries: &crate::router_autostart::remove_user_entries_for })
 }
 
 /// A line for commands that change an account's own routing while the machine's is on: the
@@ -512,7 +480,12 @@ mod tests {
     const GONE: HookRouter = HookRouter { listening: false, answers: false, pid: None, inside_claude: None, autostart: false };
 
     fn exe() -> PathBuf {
-        PathBuf::from(r"E:\Program Files\Belay\belay-router.exe")
+        PathBuf::from(r"C:\Program Files\Belay\belay-router.exe")
+    }
+
+    /// A program that is there (this test program), for what looks at the start entry's file.
+    fn real_exe() -> PathBuf {
+        std::env::current_exe().unwrap()
     }
 
     fn value(m: &RegMachine<Mem>, key: &str, name: &str) -> Option<String> {
@@ -531,7 +504,7 @@ mod tests {
         assert_eq!(value(&m, STATE_KEY, PORT_VALUE).as_deref(), Some("9001"));
         assert_eq!(
             value(&m, RUN, "BelayRouter").as_deref(),
-            Some(r#""E:\Program Files\Belay\belay-router.exe" router supervise --background --port 9001"#)
+            Some(r#""C:\Program Files\Belay\belay-router.exe" router supervise --background --port 9001"#)
         );
         assert_eq!(m.0.values.len(), 3, "{:?}", m.0.values);
         assert_eq!(m.desired().unwrap(), Some(Desired { switch: Switch::On, port: 9001 }));
@@ -610,7 +583,7 @@ mod tests {
         assert_eq!(*asked.borrow(), 0);
 
         // The installer: no router yet.
-        machine::enable(&mut m, managed.path(), &exe(), 8788, &GONE, Enable::Default).unwrap();
+        machine::enable(&mut m, managed.path(), &real_exe(), 8788, &GONE, Enable::Default).unwrap();
         assert_eq!(machine::read_drop_in(managed.path()).unwrap(), DropIn::Pending { port: 8788 });
         assert_eq!(reconcile(&m, managed.path(), &router(GONE)).unwrap(), None, "still no router: stays pending");
         let inside = HookRouter { inside_claude: Some(true), ..THERE };
@@ -642,13 +615,17 @@ mod tests {
     fn reconcile_does_not_arm_without_the_start_entry_for_the_port() {
         let managed = tempfile::tempdir().unwrap();
         let mut m = RegMachine(Mem::default());
-        machine::enable(&mut m, managed.path(), &exe(), 8788, &GONE, Enable::Default).unwrap();
+        machine::enable(&mut m, managed.path(), &real_exe(), 8788, &GONE, Enable::Default).unwrap();
         m.remove_start_entry().unwrap();
         assert_eq!(reconcile(&m, managed.path(), &|_| THERE).unwrap(), None);
-        m.set_start_entry(&machine::start_command(&exe(), 9001)).unwrap();
+        m.set_start_entry(&machine::start_command(&real_exe(), 9001)).unwrap();
         assert_eq!(reconcile(&m, managed.path(), &|_| THERE).unwrap(), None);
         assert_eq!(machine::read_drop_in(managed.path()).unwrap(), DropIn::Pending { port: 8788 });
-        m.set_start_entry(&machine::start_command(&exe(), 8788)).unwrap();
+        // For the right port, by a program that is gone (an install that was removed).
+        let gone = managed.path().join("removed").join("belay-router.exe");
+        m.set_start_entry(&machine::start_command(&gone, 8788)).unwrap();
+        assert_eq!(reconcile(&m, managed.path(), &|_| THERE).unwrap(), None);
+        m.set_start_entry(&machine::start_command(&real_exe(), 8788)).unwrap();
         assert!(reconcile(&m, managed.path(), &|_| THERE).unwrap().is_some());
     }
 
@@ -711,68 +688,37 @@ mod tests {
         assert_eq!(other_gateway(Some(&settings), None, 8788), None, "Belay's own address");
     }
 
-    fn account_with(dir: &Path, port: u16) -> PathBuf {
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, "{\"permissions\":{\"allow\":[\"Read\"]},\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo done\"}]}]}}").unwrap();
-        install::install_claude_code(&settings, &install::anthropic_base_url(port), false).unwrap();
-        install::install_claude_code_hooks(&settings, &install::hook_url(port), install::OnFailure::Block).unwrap();
-        settings
-    }
-
-    /// The account's own copy goes only once the machine's is armed, and only Belay's part of
-    /// the file: the account's other settings and hooks stay.
+    /// A switch set by hand to something that is not one stops `status` from guessing, and
+    /// stops neither way out: the uninstaller's run still removes everything.
     #[test]
-    fn an_accounts_own_copy_is_removed_once_the_machines_is_armed() {
-        let (managed, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let settings = account_with(home.path(), 8788);
-        let removed = RefCell::new(Vec::new());
-        let entries = |port: u16| {
-            removed.borrow_mut().push(port);
-            vec!["BelayRouter"]
-        };
-        let account = Account { settings: &settings, remove_logon_entries: &entries };
+    fn an_unreadable_switch_does_not_stop_recover_or_the_uninstaller() {
+        let managed = tempfile::tempdir().unwrap();
         let mut m = RegMachine(Mem::default());
-
-        // Not set up, then pending: the account's own routing is all there is. It stays.
-        assert!(tidy_account(&m, managed.path(), &account).is_empty());
-        machine::enable(&mut m, managed.path(), &exe(), 8788, &GONE, Enable::Default).unwrap();
-        assert!(tidy_account(&m, managed.path(), &account).is_empty());
-        assert!(install::claude_code_routing(&settings).unwrap().routed);
-        assert!(install::claude_code_hooks(&settings).unwrap().complete());
-        assert!(removed.borrow().is_empty());
-
         machine::enable(&mut m, managed.path(), &exe(), 8788, &THERE, Enable::Explicit).unwrap();
-        let lines = tidy_account(&m, managed.path(), &account);
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(!install::claude_code_routing(&settings).unwrap().routed);
-        assert_eq!(install::claude_code_hooks(&settings).unwrap().url, None);
-        assert_eq!(*removed.borrow(), [8788]);
-        let left: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
-        assert_eq!(left["permissions"]["allow"][0], "Read");
-        assert_eq!(left["hooks"]["Stop"][0]["hooks"][0]["command"], "echo done");
-        assert!(left.get("env").is_none(), "{left}");
-        // Again: nothing left to do in the file.
-        assert_eq!(tidy_account(&m, managed.path(), &account).len(), 1, "only the logon entry the fake always reports");
+        assert_eq!(machine::read_drop_in(managed.path()).unwrap(), DropIn::Armed { port: 8788 });
+        m.0.set(STATE_KEY, SWITCH_VALUE, "On").unwrap();
+        assert!(m.desired().is_err());
+        assert_eq!(reconcile(&m, managed.path(), &|_| GONE).unwrap_err(), m.desired().unwrap_err());
+
+        let out = machine::recover(&mut m, managed.path()).unwrap();
+        assert_eq!(out.drop_in, DropIn::Pending { port: 8788 });
+        assert_eq!(value(&m, STATE_KEY, SWITCH_VALUE).as_deref(), Some("paused"));
+
+        m.0.set(STATE_KEY, PORT_VALUE, "eighty").unwrap();
+        machine::disable(&mut m, managed.path(), true).unwrap();
+        assert!(m.0.values.is_empty(), "{:?}", m.0.values);
+        assert!(!managed.path().join("managed-settings.d").exists());
     }
 
     #[test]
-    fn an_accounts_own_copy_stays_for_another_port_or_under_an_outranking_policy() {
-        let (managed, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let none = |_: u16| Vec::new();
-        let mut m = RegMachine(Mem::default());
-        machine::enable(&mut m, managed.path(), &exe(), 8788, &THERE, Enable::Explicit).unwrap();
-
-        // The account routes to a router of its own on another port.
-        let other = account_with(home.path(), 9001);
-        assert!(tidy_account(&m, managed.path(), &Account { settings: &other, remove_logon_entries: &none }).is_empty());
-        assert!(install::claude_code_routing(&other).unwrap().routed);
-        assert_eq!(install::claude_code_hooks(&other).unwrap().port(), Some(9001));
-
-        // A policy outranks the managed folder: Claude Code ignores the machine's hooks, so
-        // the account's own are the ones that run.
-        let same = account_with(home.path(), 8788);
-        m.0.set(crate::hook_health::POLICY_KEY, crate::hook_health::POLICY_VALUE, "{\"permissions\":{}}").unwrap();
-        assert!(tidy_account(&m, managed.path(), &Account { settings: &same, remove_logon_entries: &none }).is_empty());
-        assert!(install::claude_code_hooks(&same).unwrap().complete());
+    fn a_start_entry_outside_program_files_is_warned_about() {
+        let folders = [PathBuf::from(r"C:\Program Files"), PathBuf::from(r"C:\Program Files (x86)\")];
+        assert_eq!(start_entry_warning(Path::new(r"C:\Program Files\Belay\belay-router.exe"), &folders), None);
+        assert_eq!(start_entry_warning(Path::new(r"c:\program files (x86)\Belay\belay-router.exe"), &folders), None);
+        for outside in [r"D:\src\belay\target\debug\belay-router.exe", r"C:\Program Files Evil\belay-router.exe", r"C:\Program Files"] {
+            let w = start_entry_warning(Path::new(outside), &folders).unwrap();
+            assert!(w.contains(outside) && w.contains("outside Program Files"), "{w}");
+        }
+        assert!(start_entry_warning(Path::new(r"C:\Program Files\Belay\belay-router.exe"), &[]).is_some(), "no folder known: warn");
     }
 }
