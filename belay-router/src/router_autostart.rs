@@ -41,7 +41,7 @@ pub fn logon_command(exe: &Path, port: u16) -> String {
 pub fn command_port(cmd: &str) -> Option<u16> {
     let (_, args) = split_command(cmd)?;
     let words: Vec<&str> = args.split_whitespace().collect();
-    if !words.windows(2).any(|w| w == ["router", "serve"]) {
+    if !words.windows(2).any(|w| w == ["router", "serve"] || w == ["router", "supervise"]) {
         return None;
     }
     let mut port = belay_router::DEFAULT_PORT;
@@ -56,7 +56,7 @@ pub fn command_port(cmd: &str) -> Option<u16> {
 }
 
 /// Whether a logon command starts a router on `port` with a program that is still there.
-fn command_serves(cmd: &str, port: u16) -> bool {
+pub(crate) fn command_serves(cmd: &str, port: u16) -> bool {
     command_port(cmd) == Some(port) && split_command(cmd).is_some_and(|(exe, _)| exe.is_file())
 }
 
@@ -78,7 +78,7 @@ pub fn log_path(user_belay_dir: &Path) -> PathBuf {
     user_belay_dir.join("router.log")
 }
 
-fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -99,7 +99,15 @@ fn last_lines(path: &Path, n: usize) -> String {
 /// return. With `wait`, wait until it listens (or fails) and say
 /// which; the logon entry passes `--no-wait` so nothing lingers on screen.
 pub fn serve_in_background(port: u16, child_args: Vec<OsString>, wait: bool, user_belay_dir: &Path) -> ExitCode {
-    if listening(port) {
+    start_in_background(port, child_args, wait, true, user_belay_dir)
+}
+
+/// Start this program again with `child_args` as a separate process with no window, logging
+/// to the router's log. `skip_if_listening`: do nothing when a router already listens (the
+/// supervisor is started all the same: it is what brings a router back later). With `wait`,
+/// wait until something listens on `port`, or say why nothing does.
+pub fn start_in_background(port: u16, child_args: Vec<OsString>, wait: bool, skip_if_listening: bool, user_belay_dir: &Path) -> ExitCode {
+    if skip_if_listening && listening(port) {
         println!("belay router: already running on 127.0.0.1:{port}");
         return ExitCode::SUCCESS;
     }
@@ -184,7 +192,9 @@ pub fn split_command(cmd: &str) -> Option<(PathBuf, &str)> {
 /// runs `serve --background`, which does nothing when a router already
 /// listens. Runs the command exactly as Windows would at logon.
 pub fn resume() -> Result<String, String> {
-    let entries: Vec<String> = [current()?, current_hooks()?].into_iter().flatten().collect();
+    // The start entry set for every account (`router protect enable`) first: it starts the
+    // supervised router, and the per-user entries then find one listening.
+    let entries: Vec<String> = [machine_start_entry()?, current()?, current_hooks()?].into_iter().flatten().collect();
     if entries.is_empty() {
         return Ok("autostart off: not starting the router".into());
     }
@@ -233,15 +243,34 @@ pub fn current_hooks() -> Result<Option<String>, String> {
     value_at(RUN_KEY, RUN_VALUE_HOOKS)
 }
 
-/// Whether a logon entry starts a router on `port`.
+/// Whether a logon entry starts a router on `port`: one of this account's own, or the start
+/// entry set for every account.
 pub fn serves(port: u16) -> bool {
-    serves_at(RUN_KEY, port)
+    serves_at(RUN_KEY, port) || machine_serves(port)
 }
 
 fn serves_at(key: &str, port: u16) -> bool {
     [RUN_VALUE, RUN_VALUE_HOOKS]
         .iter()
         .any(|name| value_at(key, name).ok().flatten().is_some_and(|cmd| command_serves(&cmd, port)))
+}
+
+/// The command the start entry for every account runs (`HKLM\...\Run`, set by
+/// `router protect enable`), if there is one.
+#[cfg(windows)]
+pub fn machine_start_entry() -> Result<Option<String>, String> {
+    reg::get_machine(RUN_KEY, RUN_VALUE)
+}
+
+#[cfg(not(windows))]
+pub fn machine_start_entry() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+/// Whether the start entry for every account starts a router on `port` with a program that
+/// is still there.
+pub fn machine_serves(port: u16) -> bool {
+    machine_start_entry().ok().flatten().is_some_and(|cmd| command_serves(&cmd, port))
 }
 
 /// Make sure a router starts at logon on the port Claude Code's hooks post to. The main entry
@@ -326,12 +355,13 @@ fn remove_at(_key: &str, _name: &str) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Minimal per-user (HKEY_CURRENT_USER) string values, and reading one from HKEY_LOCAL_MACHINE.
+/// Minimal string values under HKEY_CURRENT_USER and HKEY_LOCAL_MACHINE.
 #[cfg(windows)]
 pub(crate) mod reg {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ,
+        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_NOEXPAND,
+        RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -339,16 +369,32 @@ pub(crate) mod reg {
     }
 
     pub fn set(key: &str, name: &str, data: &str) -> Result<(), String> {
+        set_in(HKEY_CURRENT_USER, "HKCU", key, name, data)
+    }
+
+    /// Set a string value under HKEY_LOCAL_MACHINE. Needs administrator rights.
+    pub fn set_machine(key: &str, name: &str, data: &str) -> Result<(), String> {
+        set_in(HKEY_LOCAL_MACHINE, "HKLM", key, name, data)
+    }
+
+    /// What a refused write says, so the caller can tell the user to run elevated.
+    fn refused(what: &str, rc: u32) -> String {
+        if rc == ERROR_ACCESS_DENIED {
+            format!("{} ({what}: access is denied)", belay_router::machine::NEEDS_ADMIN)
+        } else {
+            format!("{what} (error {rc})")
+        }
+    }
+
+    fn set_in(root: HKEY, root_name: &str, key: &str, name: &str, data: &str) -> Result<(), String> {
         let (k, n, d) = (wide(key), wide(name), wide(data));
         // SAFETY: all pointers are to NUL-terminated buffers that outlive the
         // call; the size is the data's length in bytes including the NUL.
-        let rc = unsafe {
-            RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_SZ, d.as_ptr().cast(), (d.len() * 2) as u32)
-        };
+        let rc = unsafe { RegSetKeyValueW(root, k.as_ptr(), n.as_ptr(), REG_SZ, d.as_ptr().cast(), (d.len() * 2) as u32) };
         if rc == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(format!("cannot write HKCU\\{key}\\{name} (error {rc})"))
+            Err(refused(&format!("cannot write {root_name}\\{key}\\{name}"), rc))
         }
     }
 
@@ -356,16 +402,20 @@ pub(crate) mod reg {
         get_in(HKEY_CURRENT_USER, "HKCU", key, name)
     }
 
-    /// A string value under HKEY_LOCAL_MACHINE (read-only use: machine policy).
+    /// A string value under HKEY_LOCAL_MACHINE.
     pub fn get_machine(key: &str, name: &str) -> Result<Option<String>, String> {
         get_in(HKEY_LOCAL_MACHINE, "HKLM", key, name)
     }
+
+    /// A string value of either string type (REG_SZ, or REG_EXPAND_SZ as it is stored, not
+    /// expanded): Claude Code reads its policy value from both.
+    const STRING_TYPES: u32 = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
 
     fn get_in(root: HKEY, root_name: &str, key: &str, name: &str) -> Result<Option<String>, String> {
         let (k, n) = (wide(key), wide(name));
         let mut len: u32 = 0;
         // SAFETY: a size query (null data pointer) with valid NUL-terminated names.
-        let rc = unsafe { RegGetValueW(root, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut len) };
+        let rc = unsafe { RegGetValueW(root, k.as_ptr(), n.as_ptr(), STRING_TYPES, std::ptr::null_mut(), std::ptr::null_mut(), &mut len) };
         if rc == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
@@ -375,7 +425,7 @@ pub(crate) mod reg {
         let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
         let mut len = (buf.len() * 2) as u32;
         // SAFETY: `buf` holds `len` bytes, as the call is told.
-        let rc = unsafe { RegGetValueW(root, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
+        let rc = unsafe { RegGetValueW(root, k.as_ptr(), n.as_ptr(), STRING_TYPES, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
         if rc != ERROR_SUCCESS {
             return Err(format!("cannot read {root_name}\\{key}\\{name} (error {rc})"));
         }
@@ -385,13 +435,57 @@ pub(crate) mod reg {
 
     /// Returns whether the value existed.
     pub fn delete(key: &str, name: &str) -> Result<bool, String> {
+        delete_in(HKEY_CURRENT_USER, "HKCU", key, name)
+    }
+
+    /// Remove a value under HKEY_LOCAL_MACHINE. Needs administrator rights.
+    pub fn delete_machine(key: &str, name: &str) -> Result<bool, String> {
+        delete_in(HKEY_LOCAL_MACHINE, "HKLM", key, name)
+    }
+
+    fn delete_in(root: HKEY, root_name: &str, key: &str, name: &str) -> Result<bool, String> {
         let (k, n) = (wide(key), wide(name));
         // SAFETY: valid NUL-terminated names.
-        let rc = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr()) };
+        let rc = unsafe { RegDeleteKeyValueW(root, k.as_ptr(), n.as_ptr()) };
         match rc {
             ERROR_SUCCESS => Ok(true),
             ERROR_FILE_NOT_FOUND => Ok(false),
-            e => Err(format!("cannot remove HKCU\\{key}\\{name} (error {e})")),
+            e => Err(refused(&format!("cannot remove {root_name}\\{key}\\{name}"), e)),
+        }
+    }
+
+    /// Remove a key under HKEY_LOCAL_MACHINE once it holds no value and no subkey. A key
+    /// that holds something, or is not there, is left as it is.
+    pub fn delete_machine_key_if_empty(key: &str) {
+        use windows_sys::Win32::System::Registry::RegDeleteKeyW;
+        let k = wide(key);
+        // SAFETY: a valid NUL-terminated key name. RegDeleteKeyW refuses a key with subkeys;
+        // values are checked first so a key that still holds one stays.
+        unsafe {
+            let mut values: u32 = 0;
+            let mut subkeys: u32 = 0;
+            let mut handle: HKEY = std::ptr::null_mut();
+            if windows_sys::Win32::System::Registry::RegOpenKeyExW(HKEY_LOCAL_MACHINE, k.as_ptr(), 0, windows_sys::Win32::System::Registry::KEY_QUERY_VALUE, &mut handle) != ERROR_SUCCESS {
+                return;
+            }
+            let rc = windows_sys::Win32::System::Registry::RegQueryInfoKeyW(
+                handle,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &mut subkeys,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut values,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            windows_sys::Win32::System::Registry::RegCloseKey(handle);
+            if rc == ERROR_SUCCESS && values == 0 && subkeys == 0 {
+                RegDeleteKeyW(HKEY_LOCAL_MACHINE, k.as_ptr());
+            }
         }
     }
 
@@ -509,6 +603,13 @@ mod tests {
         assert!(disable_at(&key).unwrap());
         assert!(!serves_at(&key, 8788) && !serves_at(&key, 8790));
         reg::delete_key(&key);
+    }
+
+    #[test]
+    fn the_supervised_start_command_names_its_port_too() {
+        let exe = Path::new(r"C:\Program Files\Belay\belay-router.exe");
+        assert_eq!(command_port(&belay_router::machine::start_command(exe, belay_router::DEFAULT_PORT)), Some(belay_router::DEFAULT_PORT));
+        assert_eq!(command_port(&belay_router::machine::start_command(exe, 9001)), Some(9001));
     }
 
     /// Round trip through a throwaway key: never the real `Run` key.

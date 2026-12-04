@@ -11,6 +11,7 @@ pub mod audit;
 pub mod config;
 pub mod hook;
 pub mod install;
+pub mod machine;
 pub mod model_store;
 pub mod server;
 pub mod sse;

@@ -342,7 +342,161 @@ rules-only router. With belay-1 it also bundles the OCR models when a
 service restarts on its own, and if autostart is on the router comes back
 when the desktop app opens.
 
+### On by default on Windows: machine-wide routing
+
+The Windows desktop installer turns **Route Claude Code through Belay** on for
+every account on the computer. Nothing has to be switched on after the install,
+and from then on turning it off needs administrator rights: from the app's
+switch, and from the command line. It covers both ways Claude Code runs:
+
+- **Claude Code in a terminal**, through its API address (`ANTHROPIC_BASE_URL`);
+- **the Claude desktop app's Code tab**, through Belay's three hooks (that tab
+  keeps its own API address, so the address alone does not reach it).
+
+The installer runs elevated and writes three things only an administrator can
+change:
+
+| What | Where | What it does |
+|---|---|---|
+| Claude Code's API address and Belay's hooks | `C:\Program Files\ClaudeCode\managed-settings.d\50-belay-router.json` | Claude Code merges every file in this folder into its managed settings. Nothing in a user's or a project's settings overrides a managed key, and a user's `disableAllHooks` does not switch managed hooks off. Belay owns this one file and edits no other. |
+| The router's start entry | `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, value `BelayRouter` | Starts `belay router supervise` at sign-in for every account. The router runs as the signed-in account, never elevated, and is started again when it stops. |
+| The switch | `HKLM\SOFTWARE\Belay\Router` | `on`, `paused` or `off`, and the port. An upgrade reads it, so an administrator's "off" stays off. |
+
+**Start on boot** is the other switch: the Belay service, which the installer
+registers and starts, and which only an administrator can remove. The router is
+not part of that service. It starts at sign-in, not at boot, because it runs as
+the account that uses Claude Code.
+
+#### It cannot lock Claude Code out by being installed
+
+A router address with no router behind it stops Claude Code. So the managed
+settings file has two forms:
+
+- **pending**: the hooks only, fail open, and no API address. Nothing in it can
+  stop a prompt. This is what the installer writes.
+- **armed**: the API address, and the hooks fail closed. Written only when a
+  Belay router answers on the port, it was not started from inside Claude, and
+  the start entry is in place.
+
+The Belay service looks every 15 seconds and arms the file once the router
+answers. It never takes an armed file back, and it never writes over a file it
+cannot read: if stopping the router, or holding the file open, disarmed
+routing, that would be the way to turn routing off without the rights to. So
+while routing is armed and the router is down, Claude Code cannot
+connect, in a terminal and in the Code tab, until the router is back. Three
+things keep that short:
+
+- the router is supervised: when it exits it is started again after 1 second,
+  then 2, 4, up to a minute between tries;
+- `belay router start` starts it by hand, with no administrator rights;
+- `belay router recover`, **run as administrator**, is the way out when the
+  router itself is broken: it puts the file back in its pending form, so Claude
+  Code connects directly and nothing is inspected, and it stays that way until
+  an administrator runs `belay router protect enable` again. It works when the
+  switch in the registry is missing or holds something else.
+- If Belay's programs themselves are gone or broken, an administrator can
+  delete the file by hand; it is the only file Belay owns in that folder:
+
+  ```powershell
+  Remove-Item "$env:ProgramFiles\ClaudeCode\managed-settings.d\50-belay-router.json"
+  ```
+
+`belay router status` works without Claude running and says which of these
+states the machine is in, what is wrong, and which command fixes it.
+
+| Command | Rights | Effect |
+|---|---|---|
+| `belay router status` | none | The switch, the file's form, the start entry, whether the router answers, and what to run if something is wrong. `belay router protect status --json` gives the machine-wide part alone. |
+| `belay router start` | none | Start the supervised router for this account now. Run it in a terminal outside Claude. |
+| `belay router recover` | administrator | Let Claude Code through uninspected (pending form, switch `paused`). |
+| `belay router protect enable` | administrator | Turn routing on for every account. Armed at once when the router answers, otherwise within a minute of it answering. `--port` picks another port. |
+| `belay router protect disable` | administrator | Turn it off: removes the file and the start entry and sets the switch `off`. |
+
+Run without the rights, the three administrator commands change nothing and
+print the command to run in an elevated terminal. They never ask for elevation
+themselves; the app's switch shows the Windows prompt.
+
+#### What "needs an administrator" means, and what it does not
+
+- On your own computer, where your account is an administrator, it means a
+  Windows elevation prompt. That is a deliberate step, not a barrier.
+- On a computer where the user has a standard account, they cannot switch
+  routing off: not in the app, not on the command line, not by editing their
+  own settings files.
+- It is not tamper-proof against that user. They can end the router process
+  (Claude Code then cannot connect; it is not let through), and a program of
+  theirs that takes the router's port before the router does would receive
+  what Claude Code sends. Belay does not defend against either here.
+- The start entry runs the router program from the folder Belay is installed
+  in. Installed outside `Program Files`, in a folder an account without rights
+  can write, that account could replace the program the others run at
+  sign-in. `belay router protect enable` warns when the program is outside
+  `Program Files`. On a shared computer, install to the default folder.
+- One router serves the port for the whole computer. With two accounts signed
+  in at the same time, the second account's Claude Code goes through the
+  router the first account started, which runs as the first account.
+- A managed policy that outranks the folder (Claude Code's policy value under
+  `HKLM\SOFTWARE\Policies\ClaudeCode`, or server-managed settings) makes Claude
+  Code ignore the hooks in Belay's file, while it still reads the API address.
+  `belay router status` warns about the policy key. Whoever manages that
+  policy has to add Belay's hooks to it.
+- Check that your Claude Code reads the folder: `/status` in Claude Code lists
+  the managed settings it loaded. Belay does not know which Claude Code
+  version first read `managed-settings.d`.
+- If Claude Code on this computer already goes through another gateway (an
+  `ANTHROPIC_BASE_URL` Belay did not set, in the installing account's settings
+  or environment), the installer leaves routing off. Other accounts are not
+  looked at: with routing on, the managed address replaces theirs.
+
+#### Upgrades
+
+An install that predates this (0.3.x and earlier) has no
+switch stored, so **the first upgrade turns routing on**, whatever the app's
+switch showed before. After that an upgrade keeps what an administrator set:
+`off` stays off, `paused` stays paused, the port stays. During an upgrade the
+installer stops the router, removes the managed settings file, and writes it
+again in its pending form once the new files are in place. A Claude Code
+session that is open during the upgrade may be unable to connect until the new
+router answers. A session started during the upgrade connects directly and is
+not inspected, until routing is armed again within a minute of the new router
+answering. An upgrade that is cancelled or fails half way leaves the file
+removed, not armed.
+
+An account's own routing (from `belay router install`) is not touched by any
+of this. On the same port it does no harm to routing, but Belay's hooks are
+then registered twice for that account and every prompt and tool result is
+inspected twice; `belay router status` says so and names the commands that
+remove the account's own copy (`belay router uninstall --agent claude-code`,
+and the same with `--hooks`).
+
+#### macOS and Linux
+
+Nothing is on by default and nothing is enforced on macOS or Linux in this
+release. The installers there do not register a service, do not start the
+router and do not write managed settings. Routing is per account, with the
+commands below, and the account can undo it. The `protect` and `recover`
+commands say so and change nothing.
+
+#### Uninstalling
+
+The Windows uninstaller removes the managed settings file first, then the
+start entry and the switch, the uninstalling account's own router settings and
+logon entries, and the Belay service. Claude Code then connects directly. It
+cannot reach other accounts' own settings: one that ran `belay router install`
+itself keeps `ANTHROPIC_BASE_URL` (and the hooks) in its
+`~/.claude/settings.json`, and Claude Code on that account cannot connect
+until `belay router uninstall --agent claude-code` is run on that account
+before the uninstall, or those entries are deleted by hand after it. To remove everything by hand instead, as administrator:
+
+```powershell
+belay router protect disable --purge
+```
+
 ### Claude Code
+
+On Windows with the desktop installer this is already set for every account
+(see above). The commands here are the per-account way: for macOS and Linux,
+and for a router installed without the desktop installer.
 
 ```bash
 belay router install --agent claude-code
@@ -528,10 +682,13 @@ project-local config, so a repository cannot opt itself out.
 
 The router is fail-closed: while it is down, a routed agent cannot reach its
 model API.
+With `autostart enable` and `install`, the logon entry starts the router once;
+with machine-wide routing on Windows it is supervised and comes back by itself.
 
 | Command | Effect |
 |---|---|
 | `belay router serve` | Run the router in the foreground. |
+| `belay router start` | Start the router supervised: it is started again when it exits (after 1 second, doubling to a minute). What the start entry for every account runs at sign-in (`belay router supervise --background`). |
 | `belay router serve --background` | Start it with no window and return once it listens, or say why it did not start (`--no-wait` returns at once). Logs to `~/.belay/router.log`, moved to `router.log.old` past 1 MB. Does nothing when a router already listens on the port. |
 | `belay router autostart enable` | Windows: start the router at logon with a per-user entry that runs `serve --background`. |
 | `belay router autostart disable` | Stop starting it at logon, the hooks' own entry included. A running router keeps running. Warns when hooks that fail closed are left without a router at the next logon. |
@@ -540,6 +697,7 @@ model API.
 | `belay router status` | Whether Claude Code and Codex are routed, where Claude Code's hooks are registered and how they fail, the router on the hook port (running, started inside or outside Claude, starts at logon), autostart, and warnings. `--json` for one JSON object. Read-only. |
 | `belay router watch` | Each decision as it happens: decision, mode, labels, where in the request, cached blocks and time (`--last N`, default 10; `--no-follow`; `--brief`). Read from the audit log; no content is shown. |
 | `belay router uninstall --agent claude-code\|codex` | Undo `install` (only what Belay set). Autostart stays on, since another agent may still use the router; `autostart disable` turns it off. |
+| `belay router protect enable\|disable\|status`, `belay router recover` | Windows: machine-wide routing, see [above](#on-by-default-on-windows-machine-wide-routing). |
 | `belay router install --agent claude-code --hooks` | Register the three hooks for sessions the router address does not reach (the Claude desktop app's Code tab). Fail closed only when a router is running outside Claude and starts at logon, otherwise fail open; `--fail-closed` and `--fail-open` choose. `uninstall --agent claude-code --hooks` removes them, with the logon entry that existed only for them, and nothing else. |
 
 ### Modes and options

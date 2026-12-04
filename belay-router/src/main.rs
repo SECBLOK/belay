@@ -7,9 +7,11 @@
 //! same arguments.
 
 mod hook_health;
+mod protect;
 mod router_autostart;
 mod router_cmd;
 mod router_view;
+mod supervise;
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;

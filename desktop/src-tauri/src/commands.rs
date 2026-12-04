@@ -1045,9 +1045,16 @@ pub async fn resume_router() {
 }
 
 // ──────────────────────────────────────────────────────────────
-// "Route Claude Code through Belay" switch: `belay router install |
-// uninstall --agent claude-code`, run as the signed-in user (it edits
-// ~/.claude/settings.json and the per-user logon entry), never elevated.
+// "Route Claude Code through Belay" switch.
+//
+// Where machine-wide routing is supported (Windows) the switch is the machine's:
+// `belay router protect enable | disable`, run behind the elevation prompt, sets
+// Claude Code's API address and Belay's hooks for every account, and turning it
+// off needs an administrator like turning it on. The router itself is started as
+// the signed-in user, never elevated.
+//
+// Elsewhere it is the account's own: `belay router install | uninstall --agent
+// claude-code`, which edits ~/.claude/settings.json and needs no rights.
 // ──────────────────────────────────────────────────────────────
 
 /// The switch's state from `belay router status --json` (`None`: that command
@@ -1060,8 +1067,19 @@ fn router_setup_view(status: Option<Value>) -> Value {
         return serde_json::json!({ "supported": false });
     };
     let claude = &s["claude_code"];
+    let machine = &s["machine"];
+    let machine_wide = machine["supported"] == true;
+    // What the switch shows. Machine-wide, it is the administrator's switch: on from the
+    // moment it is set, also while the router is still starting and nothing is routed yet.
+    let on = if machine_wide { machine["switch"] == "on" } else { claude["routed"] == true };
     serde_json::json!({
         "supported": s["autostart_supported"] == true,
+        "on": on,
+        "machine": machine_wide,
+        "switch": machine["switch"],
+        "state": machine["state"],
+        "routed_by": claude["routed_by"],
+        "problems": machine["problems"].as_array().cloned().unwrap_or_default(),
         "routed": claude["routed"] == true,
         "other_base_url": claude["other_base_url"],
         "error": claude["error"],
@@ -1123,28 +1141,120 @@ fn last_error_line(stderr: &str) -> Option<String> {
         .map(|l| l.trim_start_matches("belay router: ").to_string())
 }
 
-/// State for the routing switch: `{ supported, routed, other_base_url, error,
-/// codex_routed, autostart, running, port }`.
+/// The PowerShell that runs `bin args..` behind the Windows elevation prompt, waits for it
+/// and exits with its exit code; 1223 (ERROR_CANCELLED) when the prompt was declined or
+/// could not be shown. The elevated program gets no window.
+#[cfg_attr(not(all(feature = "tauri", windows)), allow(dead_code))]
+fn elevated_script(bin: &str, args: &[&str]) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let list = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(",");
+    format!(
+        "try {{ $p = Start-Process -FilePath {} -ArgumentList {list} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; \
+         exit $p.ExitCode }} catch {{ exit 1223 }}",
+        quote(bin)
+    )
+}
+
+/// What a finished elevated run means for the user. `code`: the exit code, if any.
+#[cfg_attr(not(all(feature = "tauri", windows)), allow(dead_code))]
+fn elevated_outcome(what: &str, code: Option<i32>) -> Result<(), String> {
+    match code {
+        Some(0) => Ok(()),
+        Some(1223) => Err("Administrator rights were not given, so nothing was changed.".to_string()),
+        Some(c) => Err(format!("`belay {what}` did not succeed (exit code {c}). `belay router status` in a terminal says what is wrong.")),
+        None => Err(format!("`belay {what}` was ended before it finished.")),
+    }
+}
+
+/// Run `belay <args>` behind the OS elevation prompt and wait for it. Windows only: the
+/// machine-wide switch exists only there.
+#[cfg(all(feature = "tauri", feature = "tokio"))]
+async fn run_belay_elevated(args: &[&str]) -> Result<(), String> {
+    let what = args.join(" ");
+    #[cfg(windows)]
+    {
+        // Only the program installed next to this app runs behind the prompt. `$BELAY_BIN`
+        // and `PATH` are the account's to set, and must not choose what an administrator
+        // approves.
+        let bin = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(belay_bin_name())))
+            .filter(|bin| bin.is_file())
+            .ok_or_else(|| format!("`belay {what}` needs administrator rights, and the belay program was not found next to this app"))?
+            .to_string_lossy()
+            .to_string();
+        let status = hidden_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &elevated_script(&bin, args)])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|e| format!("could not open the Administrator prompt: {e}"))?;
+        elevated_outcome(&what, status.code())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("`belay {what}` needs administrator rights, and this platform has no machine-wide switch"))
+    }
+}
+
+/// Start the supervised router as the signed-in user (`belay router start`): what the switch
+/// offers when routing is on and the router is not running. No rights needed.
+#[cfg(all(feature = "tauri", feature = "tokio"))]
+#[tauri::command]
+pub async fn start_router() -> Result<Value, String> {
+    run_belay_without_pipes(&["router", "start"]).await?;
+    Ok(router_setup_view(router_status().await))
+}
+
+/// State for the routing switch: `{ supported, on, machine, switch, state, routed_by,
+/// problems, routed, other_base_url, error, codex_routed, autostart, running, port }`.
 #[cfg(all(feature = "tauri", feature = "tokio"))]
 #[tauri::command]
 pub async fn get_router_setup() -> Value {
     router_setup_view(router_status().await)
 }
 
-/// On: `belay router install --agent claude-code` (sets ANTHROPIC_BASE_URL
-/// in ~/.claude/settings.json, turns autostart on, starts the router). It
+/// Machine-wide (Windows), the change is made behind the elevation prompt and nothing
+/// changes when that is declined:
+/// * On: the router is started first, as this user (`belay router start`), then
+///   `belay router protect enable` elevated, which arms routing at once when the router
+///   answers. If it does not answer yet, routing is on and not armed: Claude Code is not
+///   routed, nothing is blocked, and the Belay service arms it once the router is there.
+/// * Off: `belay router protect disable` elevated; then this account's own copy of the
+///   routing and the hooks is removed (no rights needed), and its logon entry unless Codex
+///   still uses the router.
+///
+/// Elsewhere: `belay router install | uninstall --agent claude-code` as the user. Install
 /// refuses to replace an address it did not set, and that error is returned.
-/// Off: `belay router uninstall --agent claude-code`, and autostart off unless
-/// Codex still uses the router. A running router is left to exit at sign-out.
 #[cfg(all(feature = "tauri", feature = "tokio"))]
 #[tauri::command]
 pub async fn set_router_setup(enabled: bool) -> Result<Value, String> {
-    if enabled {
-        run_belay_without_pipes(&["router", "install", "--agent", "claude-code"]).await?;
-    } else {
-        run_belay_without_pipes(&["router", "uninstall", "--agent", "claude-code"]).await?;
-        if router_setup_view(router_status().await)["codex_routed"] != true {
-            run_belay_without_pipes(&["router", "autostart", "disable"]).await?;
+    let machine_wide = router_setup_view(router_status().await)["machine"] == true;
+    match (machine_wide, enabled) {
+        (true, true) => {
+            let started = run_belay_without_pipes(&["router", "start"]).await;
+            run_belay_elevated(&["router", "protect", "enable"]).await?;
+            if let Err(e) = started {
+                return Err(format!("Routing is on, but the router did not start, so nothing is routed yet: {e}"));
+            }
+        }
+        (true, false) => {
+            run_belay_elevated(&["router", "protect", "disable"]).await?;
+            // Best-effort: there may be nothing of this account's own to remove.
+            let _ = run_belay_without_pipes(&["router", "uninstall", "--agent", "claude-code"]).await;
+            let _ = run_belay_without_pipes(&["router", "uninstall", "--agent", "claude-code", "--hooks"]).await;
+            if router_setup_view(router_status().await)["codex_routed"] != true {
+                let _ = run_belay_without_pipes(&["router", "autostart", "disable"]).await;
+            }
+        }
+        (false, true) => run_belay_without_pipes(&["router", "install", "--agent", "claude-code"]).await?,
+        (false, false) => {
+            run_belay_without_pipes(&["router", "uninstall", "--agent", "claude-code"]).await?;
+            if router_setup_view(router_status().await)["codex_routed"] != true {
+                run_belay_without_pipes(&["router", "autostart", "disable"]).await?;
+            }
         }
     }
     Ok(router_setup_view(router_status().await))
@@ -1532,6 +1642,50 @@ mod tests {
         assert_eq!(v["routed"], false);
         assert_eq!(v["other_base_url"], "https://gw.example");
         assert_eq!(v["codex_routed"], true);
+    }
+
+    /// Machine-wide, the switch is the administrator's: on as soon as it is set, with the
+    /// state next to it so the UI can say when nothing is routed yet.
+    #[test]
+    fn the_routing_switch_follows_the_machine_where_it_is_machine_wide() {
+        let status = |routed: bool, switch: Value, state: &str| {
+            json!({
+                "claude_code": {"routed": routed, "routed_by": if routed { json!("machine") } else { Value::Null }, "other_base_url": null},
+                "codex": {"routed": false},
+                "autostart": true, "autostart_supported": true, "port": 8788, "running": routed,
+                "machine": {"supported": true, "switch": switch, "state": state, "problems": ["routing is on but not armed yet"]}
+            })
+        };
+        let v = router_setup_view(Some(status(false, json!("on"), "pending")));
+        assert_eq!((&v["machine"], &v["on"], &v["routed"], &v["state"]), (&json!(true), &json!(true), &json!(false), &json!("pending")));
+        assert_eq!(v["problems"][0], "routing is on but not armed yet");
+        let v = router_setup_view(Some(status(true, json!("on"), "armed")));
+        assert_eq!((&v["on"], &v["routed"], &v["routed_by"]), (&json!(true), &json!(true), &json!("machine")));
+        for off in [json!("off"), json!("paused"), Value::Null] {
+            assert_eq!(router_setup_view(Some(status(false, off.clone(), "absent")))["on"], false, "{off}");
+        }
+        // Not machine-wide: the switch is the account's own routing, as before.
+        let own = json!({
+            "claude_code": {"routed": true, "routed_by": "settings", "other_base_url": null},
+            "codex": {"routed": false},
+            "autostart": true, "autostart_supported": true, "port": 8788, "running": true,
+            "machine": {"supported": false}
+        });
+        let v = router_setup_view(Some(own));
+        assert_eq!((&v["machine"], &v["on"]), (&json!(false), &json!(true)));
+        assert_eq!(v["problems"], json!([]));
+    }
+
+    #[test]
+    fn the_elevated_command_is_quoted_and_a_declined_prompt_changes_nothing() {
+        let script = elevated_script(r"C:\Program Files\Belay\it's\belay.exe", &["router", "protect", "disable"]);
+        assert!(script.contains(r"-FilePath 'C:\Program Files\Belay\it''s\belay.exe'"), "{script}");
+        assert!(script.contains("-ArgumentList 'router','protect','disable' -Verb RunAs"), "{script}");
+        assert!(script.contains("-Wait") && script.contains("catch { exit 1223 }"), "{script}");
+        assert_eq!(elevated_outcome("router protect disable", Some(0)), Ok(()));
+        assert!(elevated_outcome("router protect disable", Some(1223)).unwrap_err().contains("nothing was changed"));
+        assert!(elevated_outcome("router protect disable", Some(1)).unwrap_err().contains("exit code 1"));
+        assert!(elevated_outcome("router protect disable", None).is_err());
     }
 
     #[test]

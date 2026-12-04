@@ -163,6 +163,32 @@ pub enum RouterCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Machine-wide routing (Windows): Claude Code is routed through Belay for every account
+    /// on this machine, and only an administrator can turn that off.
+    Protect {
+        #[command(subcommand)]
+        action: crate::protect::ProtectAction,
+    },
+    /// The router is broken and Claude Code cannot connect: let Claude Code through,
+    /// uninspected, until `protect enable` is run again. Needs administrator rights.
+    Recover,
+    /// Start the router for this account now, and start it again whenever it stops. Needs no
+    /// administrator rights; run it in a terminal outside Claude.
+    Start {
+        /// Default: the port machine-wide routing is set for, else 8788.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Keep a router running on a port: start it, and start it again when it exits. What the
+    /// start entry for every account runs at sign-in.
+    Supervise {
+        /// Default: the port machine-wide routing is set for, else 8788.
+        #[arg(long)]
+        port: Option<u16>,
+        /// Start the supervisor as a background process with no window and return.
+        #[arg(long)]
+        background: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -685,12 +711,25 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
             crate::router_view::run_watch(&audit_paths(), last, !no_follow, !brief);
             ExitCode::SUCCESS
         }
+        RouterCmd::Protect { action } => crate::protect::run(action),
+        RouterCmd::Recover => crate::protect::recover(),
+        RouterCmd::Start { port } => crate::protect::start(port, &user_belay_dir()),
+        RouterCmd::Supervise { port, background } => {
+            let port = port.or_else(crate::protect::machine_port).unwrap_or(belay_router::DEFAULT_PORT);
+            let dir = user_belay_dir();
+            if background {
+                return crate::supervise::run_in_background(port, false, &dir);
+            }
+            crate::supervise::run(port, &dir)
+        }
         RouterCmd::Status { json } => {
             let claude = install::claude_settings_path().and_then(|p| install::claude_code_routing(&p));
             let codex = install::codex_config_path().and_then(|p| install::codex_routed(&p));
-            let autostart = matches!(crate::router_autostart::current(), Ok(Some(_)));
+            let machine = crate::protect::report();
+            let autostart = matches!(crate::router_autostart::current(), Ok(Some(_))) || machine.as_ref().is_some_and(|m| m.start_entry.is_some());
             let port = routed_port(claude.as_ref().ok());
             let mut v = status_json(claude, codex, autostart, crate::router_autostart::listening(port));
+            add_machine_status(&mut v, machine.as_ref(), &crate::router_autostart::listening);
             v["claude_code"]["hooks"] = match install::claude_settings_path() {
                 Ok(p) => hooks_status(&p),
                 Err(e) => crate::hook_health::status_json(&Err(e.clone()), &[], &[e], &crate::hook_health::router),
@@ -698,7 +737,7 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
             if json {
                 println!("{v}");
             } else {
-                print_status(&v);
+                print_status(&v, &machine.map(|m| m.lines()).unwrap_or_default());
             }
             ExitCode::SUCCESS
         }
@@ -745,6 +784,9 @@ pub async fn run(cmd: RouterCmd) -> ExitCode {
             }
             if let Ok(Some(_)) = crate::router_autostart::current() {
                 println!("  the router still starts at logon (other agents may use it); `belay router autostart disable` stops that");
+            }
+            if let (Agent::ClaudeCode, true, Some(note)) = (Agent::from(agent), own_settings, crate::protect::still_routed_note()) {
+                println!("  {note}");
             }
             code
         }
@@ -849,7 +891,7 @@ fn keep_hook_router_running(port: u16) {
 
 /// `router status --json`: one object the desktop app's routing switch reads.
 /// An agent config that cannot be read is reported as not routed, with the error.
-fn status_json(
+pub(crate) fn status_json(
     claude: Result<install::Routing, String>,
     codex: Result<bool, String>,
     autostart: bool,
@@ -874,9 +916,31 @@ fn status_json(
     })
 }
 
-fn print_status(v: &Value) {
+/// Add machine-wide routing to `router status --json`: the `machine` object, and what it
+/// means for Claude Code. Armed, Claude Code is routed whatever the account's own settings
+/// hold (`routed_by` says which of the two routes it), and the port is the machine's.
+pub(crate) fn add_machine_status(v: &mut Value, machine: Option<&belay_router::machine::Report>, listening: &dyn Fn(u16) -> bool) {
+    use belay_router::machine::DropIn;
+    let by_settings = v["claude_code"]["routed"] == true;
+    v["claude_code"]["routed_by"] = if by_settings { "settings".into() } else { Value::Null };
+    let Some(m) = machine else {
+        v["machine"] = serde_json::json!({ "supported": false });
+        return;
+    };
+    v["machine"] = m.json(true);
+    if let DropIn::Armed { port } = m.drop_in {
+        v["claude_code"]["routed"] = true.into();
+        v["claude_code"]["routed_by"] = "machine".into();
+        v["port"] = port.into();
+        v["running"] = listening(port).into();
+    }
+}
+
+fn print_status(v: &Value, machine: &[String]) {
     let agent = |name: &str, a: &Value| {
-        let state = if a["routed"] == true {
+        let state = if a["routed_by"] == "machine" {
+            "routed through Belay for every account on this machine".to_string()
+        } else if a["routed"] == true {
             "routed through Belay".to_string()
         } else if let Some(other) = a["other_base_url"].as_str() {
             format!("not routed (ANTHROPIC_BASE_URL is {other}, not set by Belay)")
@@ -890,6 +954,9 @@ fn print_status(v: &Value) {
     };
     agent("claude code", &v["claude_code"]);
     for line in crate::hook_health::status_lines(&v["claude_code"]["hooks"]) {
+        println!("{line}");
+    }
+    for line in machine {
         println!("{line}");
     }
     agent("codex", &v["codex"]);
@@ -943,6 +1010,9 @@ fn run_autostart(action: AutostartAction) -> ExitCode {
         AutostartAction::Disable => match auto::disable() {
             Ok(was_on) => {
                 println!("{}", if was_on { "autostart off" } else { "autostart was already off" });
+                if let Ok(Some(cmd)) = auto::machine_start_entry() {
+                    println!("  the start entry for every account still starts the router at sign-in ({cmd}): `belay router protect disable`, run as administrator, removes it");
+                }
                 // Hooks that block on failure depended on it: say so now, not after the next logon.
                 if let Ok(settings) = install::claude_settings_path() {
                     let status = hooks_status(&settings);
